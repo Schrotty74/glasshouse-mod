@@ -38,6 +38,13 @@ Use it for remote control, app installation and removal, OLED panel care, privac
 
 ---
 
+## Homebrew Channel Catalog Browser Mod
+
+- **[Download the Catalog Browser Mod 1.1.1 IPK](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk)** — this fork’s optional Homebrew Channel 0.8.0 frontend, with search, round controls and one row per app in Installed and Updates. See the [release notes and SHA-256](https://github.com/Schrotty74/glasshouse-mod/releases/tag/v0.149.1#optional-homebrew-catalog-browser-mod-111).
+- **[Original Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)** — the upstream project, without this mod.
+
+The Catalog Browser Mod replaces the installed Homebrew Channel instead of adding a second app. It is separate from the Glasshouse dashboard.
+
 ## Quick start
 
 1. Root the TV and install the [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
