@@ -7,6 +7,14 @@
 
 **Own the glass.** A dashboard, privacy controls and Home Assistant bridge for rooted LG webOS TVs.
 
+## Homebrew Catalog Browser Mod
+
+**[Download our Homebrew Mod 1.1.1 (IPK)](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk)** · [Install guide and checksum](homebrew/catalog-browser/README.md)
+
+Our optional Homebrew Channel 0.8.0 build adds app search, round controls and one row per app in Installed and Updates. It replaces the existing Homebrew Channel app and is separate from the Glasshouse dashboard.
+
+Looking for the unmodified app? See the [official Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
+
 > [!NOTE]
 >
 > ## You bought the TV.
@@ -34,7 +42,7 @@ Use it for remote control, app installation and removal, OLED panel care, privac
 
 * **webOS**: 2.2 through 11 (LG's webOS 26) confirmed; tested across 2015–2026 models. Other versions likely work as well. LG names its versions two ways: [webOS version numbers](https://rorygallagher2024.github.io/glasshouse/tested-tvs/#webos-version-numbers) gives both
 * **Panels**: OLED (full panel wear telemetry and burn-in controls) and LCD (core dashboard, controls, and telemetry; OLED Care tab hides automatically)
-* **Access**: Rooted via [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel). Telnet or SSH. No external dependencies or internet access needed on the TV
+* **Access**: Rooted LG webOS TV with Telnet or SSH access. See the [Homebrew options above](#homebrew-catalog-browser-mod). No external dependencies or internet access needed on the TV
 * **Tested hardware**: 75 TVs across 51 series verified so far (LF632V, UF850T, UH600V, UH6030, UH610V, UH635V, B6, B7, SJ80, UJ63, B8, C8, LK61, UK63, LM57, UM71, UM73, C9, CX, GX, UN73, C1, G1, NANO75, NANO85, UP80, UP81, QNED82, UQ80, B2, C2, G2, C3, UR80, QNED80, B4, G3, C4, G4, QNED86, UT73, UT81, C5, G5, CS, LX3, UA73, UA75, C6, NU80, QNED84). Other rooted models should work; [see full table](https://rorygallagher2024.github.io/glasshouse/tested-tvs/)
 
 **[Read the documentation](docs/index.md)** for the features, installation, Home Assistant and security.
@@ -50,13 +58,6 @@ https://raw.githubusercontent.com/Schrotty74/glasshouse-mod/launcher-weather-wal
 ```
 
 Follow the [fork installation guide](docs/fork-installation.md) to install the published IPK or upgrade an existing official Glasshouse installation in place. Download packages from [this fork's releases](https://github.com/Schrotty74/glasshouse-mod/releases/latest). The built-in updater follows this fork after installation. Other catalog URLs and the optional [Homebrew browser mod](homebrew/catalog-browser/README.md) are listed under [Homebrew Channel catalogs](docs/homebrew-sources.md).
-
-### Optional Homebrew Catalog Browser Mod
-
-- **[Download the Catalog Browser Mod 1.1.1 IPK](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk)** — the optional Homebrew Channel 0.8.0 frontend with a search field, round controls and one row per app in Installed and Updates. See the [mod guide and checksum](homebrew/catalog-browser/README.md).
-- **[Official Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)** — the original project, without this mod.
-
-The Catalog Browser Mod replaces the installed Homebrew Channel. It is separate from the Glasshouse dashboard above.
 
 ![Glasshouse Mod on LG G5: centered Apps and Inputs, weather beside the clock and Waldsee wallpaper](docs/screenshots/glasshouse-mod-home.png)
 
