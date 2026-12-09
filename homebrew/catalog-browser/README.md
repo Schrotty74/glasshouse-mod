@@ -1,4 +1,4 @@
-# Homebrew Channel catalog browser mod 1.1.0
+# Homebrew Channel catalog browser mod 1.1.1
 
 A frontend modification for **Homebrew Channel 0.8.0** on a rooted LG TV. It adds:
 
@@ -8,13 +8,17 @@ A frontend modification for **Homebrew Channel 0.8.0** on a rooted LG TV. It add
 - **Search:** match an app title, app ID or catalog name.
 - **Catalog filter** and **A-Z / Z-A sorting**.
 
-Different catalogs can carry the same app ID and remain separate entries. The All apps total counts entries; Updates and Installed count distinct app IDs. Installed status is checked through the existing Homebrew service. Older catalog versions are not advertised as updates.
+All apps keeps entries from different catalogs. Installed and Updates show one row per app ID, choosing the highest available version among matching catalogs. The round controls stay on the right, with search on the left. Installed status is checked through the existing Homebrew service. Older catalog versions are not advertised as updates.
 
 The mod replaces only the Homebrew app's `index.html`. Its existing root service, startup hooks, app ID and repository settings stay in place. Discovery history is stored under the separate `catalogBrowserSeen.v1` localStorage key. An official Homebrew app update can replace this frontend; this installer refuses versions other than 0.8.0.
 
-## Install on a TV
+## Install the IPK
 
-Download and extract [homebrew-catalog-browser-mod_1.1.0.zip](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/homebrew-catalog-browser-mod_1.1.0.zip) on a computer. In Terminal, enter the extracted folder, replace `TV_IP` with the TV's address and copy these files:
+Download the [IPK](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk) ([SHA-256](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk.sha256)). It replaces the existing Homebrew Channel app because the app ID stays the same.
+
+## Install the frontend only
+
+Download and extract [homebrew-catalog-browser-mod_1.1.1.zip](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/homebrew-catalog-browser-mod_1.1.1.zip) on a computer. In Terminal, enter the extracted folder, replace `TV_IP` with the TV's address and copy these files:
 
 ```sh
 ssh root@TV_IP 'mkdir /tmp/hbc-catalog-browser-mod'
@@ -66,4 +70,4 @@ The result is `dist/index.html`. This package uses only that frontend, not the s
 
 ## Validation
 
-Built from the official Homebrew Channel v0.8.0 tag. The original filter patch applies without changes to the frontend source. The production bundle parses as ES5. The helper tests and a local browser test with fixture data passed for updates, installed and newly discovered views, catalog filtering, reverse sorting and live search. Installer and restore were tested against a simulated TV filesystem. This version has not been installed or tested on an LG TV.
+Built from the official Homebrew Channel v0.8.0 tag. The original filter patch applies without changes to the frontend source. The production bundle parses as ES5. The helper tests and a local browser test with fixture data passed for updates, installed and newly discovered views, catalog filtering, reverse sorting, duplicate app handling, live search and toolbar layout at 720p and 1080p. Installer and restore were tested against a simulated TV filesystem. The owner confirmed this version on their LG.

@@ -7,5 +7,15 @@
   "helper_tests": "passed",
   "browser_with_fixture_data": "passed",
   "installer_restore_simulation": "passed",
-  "real_tv_tested": false
+  "real_tv_tested": true,
+  "mod": "1.1.1",
+  "browser_fixture_tests": [
+    "duplicate app IDs and counts",
+    "newest version",
+    "search",
+    "catalog filter",
+    "sorting",
+    "round buttons and aligned toolbar at 720p and 1080p"
+  ],
+  "real_tv_test_source": "Owner confirmed this build after installing it on their LG; scope of hardware checks not recorded."
 }

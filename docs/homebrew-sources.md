@@ -20,6 +20,6 @@ For installing this fork, including upgrades from official Glasshouse, see the [
 
 ## Optional Homebrew browser controls
 
-The [catalog browser mod](https://github.com/Schrotty74/glasshouse-mod/blob/launcher-weather-waldsee/homebrew/catalog-browser/README.md) adds an update counter, Installed and Newly discovered views, search, a catalog filter and alphabetical sorting to Homebrew Channel 0.8.0. The screenshot below shows the earlier mod; version 1.1.0 keeps the same controls. It includes a verified frontend package, an installer, a restore script and a source patch.
+The [catalog browser mod](https://github.com/Schrotty74/glasshouse-mod/blob/launcher-weather-waldsee/homebrew/catalog-browser/README.md) adds an update counter, Installed and Newly discovered views, search, a catalog filter and alphabetical sorting to Homebrew Channel 0.8.0. The screenshot below shows the earlier mod; version 1.1.1 puts the search field on the left and round controls on the right, and shows each app only once in Installed and Updates. It includes a verified frontend package, an installer, a restore script and a source patch.
 
 ![Homebrew catalog browser mod showing the Installed view and filter controls on LG G5](screenshots/homebrew-catalog-browser.png)

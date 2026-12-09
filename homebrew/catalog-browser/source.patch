@@ -1,9 +1,9 @@
 diff --git a/frontend/catalog-browser.js b/frontend/catalog-browser.js
 new file mode 100644
-index 0000000..0db92ef
+index 0000000..47a5461
 --- /dev/null
 +++ b/frontend/catalog-browser.js
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,246 @@
 +// Small ES5-only helpers for the Homebrew Channel catalog browser.
 +
 +var TRACKER_KEY = 'catalogBrowserSeen.v1';
@@ -127,6 +127,25 @@ index 0000000..0db92ef
 +  return value === null || value === undefined ? '' : String(value).toLowerCase();
 +}
 +
++function preferCatalogRow(candidate, current) {
++  var a = (candidate.manifest || {}).version;
++  var b = (current.manifest || {}).version;
++  var comparison = compareVersions(a, b);
++  if (comparison) return comparison > 0;
++  if (comparison === null && !!parseVersion(a) !== !!parseVersion(b)) return !!parseVersion(a);
++  if (!!candidate.official !== !!current.official) return !!candidate.official;
++  return String(candidate.uid) < String(current.uid);
++}
++
++function uniqueAppRows(rows) {
++  var byId = Object.create(null);
++  rows.forEach(function (row) {
++    var id = row.id || row.uid;
++    if (!byId[id] || preferCatalogRow(row, byId[id])) byId[id] = row;
++  });
++  return Object.keys(byId).map(function (id) { return byId[id]; });
++}
++
 +function select(rows, options) {
 +  options = options || {};
 +  var mode = options.mode || 'all';
@@ -143,6 +162,7 @@ index 0000000..0db92ef
 +    }
 +    return true;
 +  });
++  if (mode === 'installed' || mode === 'updates') selected = uniqueAppRows(selected);
 +  selected.sort(function (left, right) {
 +    var a = lower(left.title);
 +    var b = lower(right.title);
@@ -231,10 +251,10 @@ index 0000000..0db92ef
 +  createTracker: createTracker,
 +};
 diff --git a/frontend/views/BrowserPanel.js b/frontend/views/BrowserPanel.js
-index 0afe3bd..09d60d9 100644
+index 0afe3bd..fd8606e 100644
 --- a/frontend/views/BrowserPanel.js
 +++ b/frontend/views/BrowserPanel.js
-@@ -1,204 +1,243 @@
+@@ -1,204 +1,257 @@
 -var
 -  kind = require('enyo/kind'),
 +var kind = require('enyo/kind'),
@@ -243,7 +263,6 @@ index 0afe3bd..09d60d9 100644
    Overlay = require('moonstone/Overlay'),
    Item = require('moonstone/Item'),
    IconButton = require('moonstone/IconButton'),
-+  Button = require('moonstone/Button'),
 +  Input = require('moonstone/Input'),
 +  InputDecorator = require('moonstone/InputDecorator'),
    Scroller = require('moonstone/Scroller'),
@@ -334,33 +353,42 @@ index 0afe3bd..09d60d9 100644
    ]
  });
  
++function toolbarButton(name, icon, caption, ontap, mode) {
++  return {style: 'text-align:center;min-width:4rem;white-space:nowrap', components: [
++    {kind: IconButton, small: true, name: name, icon: icon, accessibilityLabel: caption, ontap: ontap, mode: mode},
++    {name: name + 'Caption', content: caption, style: 'font-size:0.66rem;margin-top:0.22rem;color:#ddd'}
++  ]};
++}
++
  module.exports = kind({
 -  name: 'BrowserPanel',
 -  kind: Panel,
 -  title: 'Homebrew Channel',
 -  titleBelow: 'webosbrew.org',
 -  headerType: 'medium',
+-  headerComponents: [
+-    {kind: IconButton, icon: 'rollbackward', ontap: 'refresh'},
+-    {kind: IconButton, icon: 'gear', ontap: 'openSettings'},
+-  ],
 +  name: 'BrowserPanel', kind: Panel, title: 'Homebrew Channel',
 +  titleBelow: 'Catalog browser mod', headerType: 'medium',
-   headerComponents: [
-     {kind: IconButton, icon: 'rollbackward', ontap: 'refresh'},
--    {kind: IconButton, icon: 'gear', ontap: 'openSettings'},
-+    {kind: IconButton, icon: 'gear', ontap: 'openSettings'}
-   ],
    components: [
-+    {name: 'filters', style: 'padding-bottom:0.6rem', components: [
-+      {classes: 'moon-hspacing', components: [
-+        {kind: Button, name: 'allButton', content: 'All apps', mode: 'all', ontap: 'chooseMode', small: true},
-+        {kind: Button, name: 'updatesButton', content: 'Updates (checking)', mode: 'updates', ontap: 'chooseMode', small: true},
-+        {kind: Button, name: 'installedButton', content: 'Installed', mode: 'installed', ontap: 'chooseMode', small: true},
-+        {kind: Button, name: 'newButton', content: 'Newly discovered', mode: 'new', ontap: 'chooseMode', small: true}
-+      ]},
-+      {classes: 'moon-hspacing', style: 'margin-top:0.7rem', components: [
-+        {kind: InputDecorator, style: 'width:43%;display:inline-block;vertical-align:middle', components: [
-+          {kind: Input, name: 'search', placeholder: 'Search apps or app IDs', style: 'width:100%', oninput: 'searchChanged', onchange: 'searchChanged'}
++    {name: 'filters', style: 'padding:0 0.4rem 0.6rem', components: [
++      {name: 'catalogToolbar', style: 'display:-webkit-flex;display:flex;align-items:flex-start;justify-content:space-between', components: [
++        {kind: InputDecorator, name: 'searchBox', style: 'width:26%;max-width:19rem;min-width:9rem;margin:0 0.8rem 0 0;box-sizing:border-box', components: [
++          {kind: Input, name: 'search', placeholder: 'Search apps or app IDs', accessibilityLabel: 'Search apps or app IDs',
++            dismissOnEnter: true, style: 'width:100%;box-sizing:border-box;font-size:1rem', oninput: 'searchChanged', onchange: 'searchChanged'}
 +        ]},
-+        {kind: Button, name: 'catalogButton', content: 'Catalog: All', ontap: 'showCatalogs', small: true, style: 'max-width:30%;overflow:hidden;vertical-align:middle'},
-+        {kind: Button, name: 'sortButton', content: 'Sort: A-Z', ontap: 'toggleSort', small: true, style: 'vertical-align:middle'}
++        {name: 'catalogToolbarButtons', style: 'display:-webkit-flex;display:flex;justify-content:flex-end;align-items:flex-start;flex-wrap:wrap', components: [
++          toolbarButton('allButton', 'list', 'All apps', 'chooseMode', 'all'),
++          toolbarButton('updatesButton', 'arrowlargedown', 'Updates', 'chooseMode', 'updates'),
++          toolbarButton('installedButton', 'check', 'Installed', 'chooseMode', 'installed'),
++          toolbarButton('newButton', 'plus', 'New', 'chooseMode', 'new'),
++          toolbarButton('catalogButton', 'funnel', 'Catalog', 'showCatalogs'),
++          toolbarButton('sortButton', 'arrowlargeup', 'A-Z', 'toggleSort'),
++          toolbarButton('refreshButton', 'rollbackward', 'Refresh', 'refresh'),
++          toolbarButton('settingsButton', 'gear', 'Settings', 'openSettings')
++        ]}
 +      ]},
 +      {name: 'summary', content: 'Loading catalogs...', style: 'padding-top:0.6rem;font-size:0.85rem;color:#aaa'},
 +      {name: 'emptyMessage', showing: false, content: 'No apps match these filters.', style: 'padding:0.5rem 0;color:#ddd'}
@@ -568,8 +596,13 @@ index 0afe3bd..09d60d9 100644
 +            done();
 +          }).error(done).go();
 +      })(this._manifestQueue.shift());
-+    }
-+  },
+     }
+   },
+-  openSettings: function (sender, ev) {
+-    this.doRequestPushPanel({
+-      panel: {
+-        kind: SettingsPanel,
+-      }
 +  _scheduleView: function () {
 +    var self = this;
 +    clearTimeout(this._viewTimer);
@@ -577,21 +610,26 @@ index 0afe3bd..09d60d9 100644
 +  },
 +  _renderView: function () {
 +    var rows = Browser.decorate(this._entries || [], this._inventory || {}, this._newKeys || {});
-+    var counts = Browser.counts(rows);
-+    var visible = Browser.select(rows, {mode: this._mode, query: this.$.search.get('value') || '', repo: this._repo, descending: this._descending});
++    var candidates = Browser.select(rows, {query: this.$.search.get('value') || '', repo: this._repo});
++    var counts = Browser.counts(candidates);
++    var visible = Browser.select(candidates, {mode: this._mode, descending: this._descending});
 +    var pending = this._inventoryQueue.length + this._inventoryActive + this._manifestQueue.length + this._manifestActive;
-+    this.$.allButton.set('content', 'All apps (' + counts.all + ')');
-+    this.$.updatesButton.set('content', 'Updates (' + counts.updates + (pending || this._remaining ? '...' : '') + ')');
-+    this.$.installedButton.set('content', 'Installed (' + counts.installed + ')');
-+    this.$.newButton.set('content', 'Newly discovered (' + counts.newlyDiscovered + ')');
++    this._setToolbarCaption('allButton', 'All apps (' + counts.all + ')');
++    this._setToolbarCaption('updatesButton', 'Updates (' + counts.updates + (pending || this._remaining ? '...' : '') + ')');
++    this._setToolbarCaption('installedButton', 'Installed (' + counts.installed + ')');
++    this._setToolbarCaption('newButton', 'New (' + counts.newlyDiscovered + ')');
 +    var self = this;
 +    ['all', 'updates', 'installed', 'new'].forEach(function (mode, i) {
 +      var button = [self.$.allButton, self.$.updatesButton, self.$.installedButton, self.$.newButton][i];
 +      button.applyStyle('box-shadow', mode === self._mode ? 'inset 0 -0.18rem #e89d35' : null);
-+    });
-+    this.$.catalogButton.set('content', 'Catalog: ' + (this._repo ? Browser.repoLabel(this._repo) : 'All'));
-+    this.$.sortButton.set('content', this._descending ? 'Sort: Z-A' : 'Sort: A-Z');
-+    var status = visible.length + ' catalog entries shown';
+     });
++    this._setToolbarCaption('catalogButton', this._repo ? 'Catalog *' : 'Catalog');
++    this.$.catalogButton.set('accessibilityLabel', 'Catalog: ' + (this._repo ? Browser.repoLabel(this._repo) : 'All'));
++    this._setToolbarCaption('sortButton', this._descending ? 'Z-A' : 'A-Z');
++    this.$.sortButton.set('icon', this._descending ? 'arrowlargedown' : 'arrowlargeup');
++    this.$.sortButton.set('accessibilityLabel', this._descending ? 'Sort: Z-A' : 'Sort: A-Z');
++    var status = visible.length + (this._mode === 'installed' || this._mode === 'updates' ? ' apps shown' : ' catalog entries shown');
++    if (this._repo) status += ' | Catalog: ' + Browser.repoLabel(this._repo);
 +    if (this._remaining) status += ' | Loading ' + this._remaining + ' catalogs';
 +    if (pending) status += ' | Checking installed versions';
 +    if (this._errors.length) status += ' | ' + this._errors.length + ' catalog errors';
@@ -601,13 +639,12 @@ index 0afe3bd..09d60d9 100644
 +    if (signature !== this._viewSignature) {
 +      this._viewSignature = signature;
 +      this._visible.empty(visible, {destroy: true});
-     }
-   },
--  openSettings: function (sender, ev) {
--    this.doRequestPushPanel({
--      panel: {
--        kind: SettingsPanel,
--      }
++    }
++  },
++  _setToolbarCaption: function (name, caption) {
++    this.$[name + 'Caption'].set('content', caption);
++    this.$[name].set('accessibilityLabel', caption);
++  },
 +  chooseMode: function (sender) { this._mode = sender.mode; this._renderView(); },
 +  searchChanged: function () { this._scheduleView(); },
 +  toggleSort: function () { this._descending = !this._descending; this._renderView(); },
@@ -617,7 +654,7 @@ index 0afe3bd..09d60d9 100644
 +    [{url: '', label: 'All catalogs'}].concat(this._repos.map(function (url) { return {url: url, label: Browser.repoLabel(url)}; })).forEach(function (entry) {
 +      self.$.catalogChoices.createComponent({kind: Item, content: entry.label,
 +        catalogURL: entry.url, ontap: 'chooseCatalog'}, {owner: self});
-     });
++    });
 +    this.$.catalogChoices.render(); this.$.catalogPopup.show();
 +  },
 +  chooseCatalog: function (sender) { this._repo = sender.catalogURL; this.$.catalogPopup.hide(); this._renderView(); },
@@ -629,10 +666,10 @@ index 0afe3bd..09d60d9 100644
  });
 diff --git a/tools/test-catalog-browser.js b/tools/test-catalog-browser.js
 new file mode 100644
-index 0000000..247eee9
+index 0000000..4c99cce
 --- /dev/null
 +++ b/tools/test-catalog-browser.js
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,100 @@
 +var assert = require('assert');
 +var catalog = require('../frontend/catalog-browser');
 +
@@ -671,7 +708,9 @@ index 0000000..247eee9
 +  assert.strictEqual(catalog.decorate([sampleRows()[0]], {}, [])[0].status, 'unknown');
 +
 +  assert.strictEqual(catalog.select(rows, {mode: 'updates'}).length, 1);
-+  assert.strictEqual(catalog.select(rows, {mode: 'installed'}).length, 2);
++  assert.strictEqual(catalog.select(rows, {mode: 'installed'}).length, 1);
++  assert.strictEqual(catalog.select(rows, {mode: 'installed'})[0].uid, 'app|repo-a');
++  assert.strictEqual(catalog.select(rows, {mode: 'installed', query: 'repo-b'})[0].uid, 'app|repo-b');
 +  assert.strictEqual(catalog.select(rows, {mode: 'new'}).length, 1);
 +  assert.strictEqual(catalog.select(rows, {query: 'repo-b'}).length, 1);
 +  assert.strictEqual(catalog.select(rows, {query: 'beta'}).length, 1);
@@ -684,6 +723,11 @@ index 0000000..247eee9
 +    sampleRows()[0],
 +    {uid: 'app|repo-c', id: 'app', title: 'Alpha duplicate', repository: 'https://example.org', manifest: {version: '3.0'}},
 +  ], {app: {known: true, version: '1.0'}}, {'app|repo-a': true, 'app|repo-c': true});
++  assert.strictEqual(catalog.select(duplicateRows, {mode: 'updates'}).length, 1);
++  assert.strictEqual(catalog.select(duplicateRows, {mode: 'updates'})[0].uid, 'app|repo-c');
++  assert.strictEqual(catalog.select(duplicateRows.slice().reverse(), {mode: 'updates'})[0].uid, 'app|repo-c');
++  assert.strictEqual(catalog.select(duplicateRows, {mode: 'installed', repo: sampleRows()[0].repository})[0].uid, 'app|repo-a');
++  assert.strictEqual(catalog.select(duplicateRows, {mode: 'all'}).length, 2);
 +  assert.deepStrictEqual(catalog.counts(duplicateRows), {all: 2, updates: 1, installed: 1, newlyDiscovered: 1});
 +  assert.strictEqual(catalog.repoLabel('https://raw.githubusercontent.com/owner/repo/main/repo.json'), 'owner/repo');
 +}
