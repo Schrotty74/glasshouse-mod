@@ -51,6 +51,10 @@ ssh root@TV_IP 'rm -f /tmp/hbc-catalog-browser-mod/restore.sh; rmdir /tmp/hbc-ca
 
 Restoring the frontend retains catalog settings and discovery history.
 
+## Original project
+
+This mod is based on the [official Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel) by webOSBrew. The original download is not required when using the mod IPK.
+
 ## Rebuild from source
 
 `source.patch` applies to [webosbrew/webos-homebrew-channel](https://github.com/webosbrew/webos-homebrew-channel) commit `18932f07c5ac74b5638b99c5e6889ea540760511`. The frontend remains ES5. Use Node 20, as the upstream Enyo build tools rely on APIs removed from newer Node versions.

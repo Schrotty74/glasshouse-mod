@@ -13,8 +13,6 @@
 
 Our optional Homebrew Channel 0.8.0 build adds app search, round controls and one row per app in Installed and Updates. It replaces the existing Homebrew Channel app and is separate from the Glasshouse dashboard.
 
-Looking for the unmodified app? See the [official Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
-
 > [!NOTE]
 >
 > ## You bought the TV.
