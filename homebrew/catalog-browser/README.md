@@ -14,11 +14,11 @@ The mod replaces only the Homebrew app's `index.html`. Its existing root service
 
 ## Install the IPK
 
-Download the [IPK](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk) ([SHA-256](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk.sha256)). It replaces the existing Homebrew Channel app because the app ID stays the same.
+Download the [IPK](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk) ([SHA-256](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk.sha256)). It replaces the existing Homebrew Channel app because the app ID stays the same.
 
 ## Install the frontend only
 
-Download and extract [homebrew-catalog-browser-mod_1.1.1.zip](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.139.1/homebrew-catalog-browser-mod_1.1.1.zip) on a computer. In Terminal, enter the extracted folder, replace `TV_IP` with the TV's address and copy these files:
+Download and extract [homebrew-catalog-browser-mod_1.1.1.zip](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/homebrew-catalog-browser-mod_1.1.1.zip) on a computer. In Terminal, enter the extracted folder, replace `TV_IP` with the TV's address and copy these files:
 
 ```sh
 ssh root@TV_IP 'mkdir /tmp/hbc-catalog-browser-mod'

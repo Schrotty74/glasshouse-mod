@@ -51,6 +51,13 @@ https://raw.githubusercontent.com/Schrotty74/glasshouse-mod/launcher-weather-wal
 
 Follow the [fork installation guide](docs/fork-installation.md) to install the published IPK or upgrade an existing official Glasshouse installation in place. Download packages from [this fork's releases](https://github.com/Schrotty74/glasshouse-mod/releases/latest). The built-in updater follows this fork after installation. Other catalog URLs and the optional [Homebrew browser mod](homebrew/catalog-browser/README.md) are listed under [Homebrew Channel catalogs](docs/homebrew-sources.md).
 
+### Optional Homebrew Catalog Browser Mod
+
+- **[Download the Catalog Browser Mod 1.1.1 IPK](https://github.com/Schrotty74/glasshouse-mod/releases/download/v0.149.1/Homebrew-Channel_0.8.0_Catalog-Browser-Mod-1.1.1_all.ipk)** — the optional Homebrew Channel 0.8.0 frontend with a search field, round controls and one row per app in Installed and Updates. See the [mod guide and checksum](homebrew/catalog-browser/README.md).
+- **[Official Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)** — the original project, without this mod.
+
+The Catalog Browser Mod replaces the installed Homebrew Channel. It is separate from the Glasshouse dashboard above.
+
 ![Glasshouse Mod on LG G5: centered Apps and Inputs, weather beside the clock and Waldsee wallpaper](docs/screenshots/glasshouse-mod-home.png)
 
 The screenshot shows the fork's layout on an LG G5. The four time-of-day wallpapers are included in the release as `waldsee-wallpapers.zip`.
