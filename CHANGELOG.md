@@ -1,5 +1,12 @@
 # Glasshouse Mod changelog
 
+## 0.168.1 (local integration candidate, not released)
+
+- Integrate the upstream Glasshouse 0.168.0 release, including the newer Home layouts, icon shapes, video backgrounds, Home Assistant controls and IPTV improvements.
+- Keep the Mod's Hearth ZIP import and overlays, Waldsee images, local weather selection, Homebrew Catalog Browser and fork update channel.
+- Keep existing settings and wallpapers in place. The Mod still accepts older backups, and private backups also support the new video wallpaper selection.
+- This is a local candidate; no physical-TV verification or public release yet.
+
 ## 0.149.1
 
 - Merge Glasshouse 0.149.0, including its new launcher options, Inputs and Remote tabs, wallpaper animation and shuffle, and Home Assistant weather.

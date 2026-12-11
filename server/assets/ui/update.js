@@ -67,6 +67,16 @@ function renderUpdate(d) {
     disabled: !d.writable
   });
 
+  if (typeof d.askOnTv === 'boolean') {
+    updateToggle('upd-asktv', {
+      cls: d.askOnTv ? 'good' : 'idle',
+      label: d.askOnTv ? t('common.on', 'On') : t('common.off', 'Off'),
+      on: d.askOnTv,
+      // It asks about what the daily check finds.
+      disabled: !d.writable || !d.autoCheck
+    });
+  }
+
   // Answers from actions that predate the setting leave it as it was.
   if (typeof d.tvUpdatesBlocked === 'boolean') {
     updateToggle('upd-tvblock', {
@@ -75,6 +85,20 @@ function renderUpdate(d) {
       on: d.tvUpdatesBlocked,
       disabled: !d.writable
     });
+  }
+
+  // LG's switch for store apps updating by themselves: only where the TV has it.
+  const appRow = q('upd-appauto-row');
+  if (appRow && d.appAutoUpdate !== undefined) {
+    appRow.hidden = typeof d.appAutoUpdate !== 'boolean';
+    if (typeof d.appAutoUpdate === 'boolean') {
+      updateToggle('upd-appauto', {
+        cls: d.appAutoUpdate ? 'good' : 'idle',
+        label: d.appAutoUpdate ? t('common.on', 'On') : t('common.off', 'Off'),
+        on: d.appAutoUpdate,
+        disabled: !d.writable
+      });
+    }
   }
 
   // null until the server's first attempt ends; absent from older servers.
@@ -113,6 +137,19 @@ function renderUpdate(d) {
       on: d.prometheusEnabled,
       disabled: !d.writable
     });
+  }
+  if (typeof d.screenGlowAllowed === 'boolean') {
+    // A TV with no capture service has nothing to switch: the row says so.
+    const none = d.screenGlowSupported === false;
+    q('srv-glow').hidden = none;
+    q('srv-glow-none').hidden = !none;
+    updateToggle('srv-glow', {
+      cls: d.screenGlowAllowed ? 'good' : 'idle',
+      label: d.screenGlowAllowed ? t('common.on', 'On') : t('common.off', 'Off'),
+      on: d.screenGlowAllowed,
+      disabled: !d.writable
+    });
+    glowAllowed(d.screenGlowAllowed && !none);
   }
   if (d.watchHistory) {
     updateToggle('srv-watch', {
@@ -162,6 +199,43 @@ function renderUpdate(d) {
     }
   }
 
+  const pbRow = q('exp-palmbus-row');
+  if (pbRow) {
+    const pb = d.palmbus;
+    pbRow.hidden = !(pb && pb.available);
+    if (pb && pb.available) {
+      updateToggle('exp-palmbus', {
+        cls: pb.on ? 'good' : 'idle',
+        label: pb.on ? t('common.on', 'On') : t('common.off', 'Off'),
+        on: pb.on,
+        disabled: !d.writable
+      });
+      const parts = [];
+      // The reason, and what goes the usual way, are for a report (pb.report.details), not this line.
+      if (pb.off) parts.push(t('server.experimental.palmbus.off', 'It switched itself off after problems on this TV. Switch it on to try again.'));
+      else if (pb.setting === null) parts.push(pb.byDefault
+        ? t('server.experimental.palmbus.defaultOn', 'On by default for this TV\u2019s webOS version.')
+        : t('server.experimental.palmbus.defaultOff', 'Off by default for this TV\u2019s webOS version.'));
+      else parts.push(pb.setting
+        ? t('server.experimental.palmbus.switchedOn', 'Switched on.')
+        : t('server.experimental.palmbus.switchedOff', 'Switched off.'));
+      const note = q('exp-palmbus-note');
+      note.textContent = parts.join(' ');
+      if (pb.setting !== null && d.writable) {
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'link-btn';
+        back.textContent = t('server.experimental.palmbus.useDefault', 'Use the default');
+        back.onclick = () => setExpPalmbus('default');
+        note.appendChild(document.createTextNode(' '));
+        note.appendChild(back);
+      }
+      q('exp-palmbus-compat').innerHTML = pb.standing === 'untried' && pb.report
+        ? homeCompatNote(t('server.experimental.palmbus.untried', 'Not yet reported working on webOS {version}. If anything stops working while it is on, switch it off, and let us know either way.', { version: pb.webos || '?' }), pb.report)
+        : '';
+    }
+  }
+
   const pointerRow = q('exp-pointer-row');
   if (pointerRow && d.pointer) {
     pointerRow.hidden = !d.pointer.supported;
@@ -179,20 +253,6 @@ function renderUpdate(d) {
     rate.value = String(d.pointer.updatesPerSecond);
     rate.disabled = !d.writable;
     applyPointerSettings(Object.assign({ allowControl: !!d.writable }, d.pointer));
-  }
-
-  // Offered where the input bar has not been tried; where it has, it needs no switch.
-  const barRow = q('exp-inputbar-row');
-  if (barRow) {
-    barRow.hidden = !(d.inputBar && d.inputBar.standing === 'experimental');
-    if (d.inputBar) {
-      updateToggle('exp-inputbar', {
-        cls: d.inputBar.experimental ? 'good' : 'idle',
-        label: d.inputBar.experimental ? t('common.on', 'On') : t('common.off', 'Off'),
-        on: d.inputBar.experimental,
-        disabled: !d.writable
-      });
-    }
   }
 
   msg.textContent = (d.state === 'error' || d.state === 'offline') ? (d.error || t('server.checkFailed', 'the check failed'))
@@ -481,10 +541,24 @@ async function toggleTvUpdates() {
   if (r && r.ok) renderUpdate(r); else loadUpdate();
 }
 
+async function toggleAppAutoUpdate() {
+  const b = q('upd-appauto');
+  b.disabled = true;
+  const r = await sendCommand('appAutoUpdate', !b.dataset.on);
+  if (r && r.ok) renderUpdate(r); else loadUpdate();
+}
+
 async function toggleAutoCheck() {
   const b = q('upd-auto');
   b.disabled = true;
   const r = await sendCommand('updateAutoCheck', !b.dataset.on);
+  if (r && r.ok) renderUpdate(r); else loadUpdate();
+}
+
+async function toggleAskOnTv() {
+  const b = q('upd-asktv');
+  b.disabled = true;
+  const r = await sendCommand('updateAskOnTv', !b.dataset.on);
   if (r && r.ok) renderUpdate(r); else loadUpdate();
 }
 
@@ -763,6 +837,13 @@ async function toggleWatchTime() {
   if (r && r.ok) renderUpdate(r); else loadUpdate();
 }
 
+async function toggleScreenGlowAllowed() {
+  const b = q('srv-glow');
+  b.disabled = true;
+  const r = await sendCommand('setScreenGlowAllowed', !b.dataset.on);
+  if (r && r.ok) renderUpdate(r); else loadUpdate();
+}
+
 // Stopping keeps what is there; this deletes it.
 async function clearWatchTime() {
   if (!confirm(t('server.watch.clearConfirm', 'Delete all watch time kept on the TV?'))) return;
@@ -902,6 +983,15 @@ async function toggleExpScreensaver() {
   if (r && r.ok) renderUpdate(r); else loadUpdate();
 }
 
+async function setExpPalmbus(value) {
+  const b = q('exp-palmbus');
+  b.disabled = true;
+  const r = await sendCommand('setLunaViaPalmbus', value);
+  if (r && r.ok) renderUpdate(r); else loadUpdate();
+}
+
+function toggleExpPalmbus() { setExpPalmbus(!q('exp-palmbus').dataset.on); }
+
 async function toggleExpPointer() {
   const b = q('exp-pointer');
   b.disabled = true;
@@ -919,13 +1009,6 @@ async function savePointerSettings() {
 }
 q('exp-pointer-transport').addEventListener('change', savePointerSettings);
 q('exp-pointer-rate').addEventListener('change', savePointerSettings);
-
-async function toggleExpInputBar() {
-  const b = q('exp-inputbar');
-  b.disabled = true;
-  const r = await sendCommand('setInputBarAllowed', !b.dataset.on);
-  if (r && r.ok) renderUpdate(r); else loadUpdate();
-}
 
 async function toggleNetworkDebugger() {
   const b = q('srv-devtools');

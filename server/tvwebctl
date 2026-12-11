@@ -156,10 +156,12 @@ start_watch() {
 # such a child sits on a lock it inherited held, and the server waits on it with
 # its event loop frozen: "heartbeat 149s old" after a resume from standby, the
 # child a copy of tvweb.js in futex_wait_queue_me. The server starts nothing
-# else that runs node but its workers, the remote's buttons, Internet TV's jobs
-# (lib/iptv-worker.js, which can run for minutes) and its recording for pausing
-# live TV (lib/iptv-timeshift-worker.js, for as long as a channel plays), so any other child
-# still running the server's own binary is one.
+# else that runs node but its workers, the remote's buttons, IPTV's jobs
+# (lib/iptv-worker.js, which can run for minutes), its recording for pausing
+# live TV (lib/iptv-timeshift-worker.js, for as long as a channel plays) and its
+# recording of a programme (lib/iptv-record-worker.js, for hours), so any other child
+# still running the server's own binary is one. A worker left out of the list
+# below is killed within seconds: a programme's recording was, 6 to 28 s in (a C6).
 # The binary rather than the name: node 22.15 and later rename the main thread,
 # which the fork inherits, to MainThread (24.21) or node-MainThread. The window
 # is normally microseconds; one still there seconds later is killed, which
@@ -172,7 +174,7 @@ stuck_children() {
     [ "$ppid" = "$1" ] || continue
     [ "$(readlink "/proc/$cpid/exe" 2>/dev/null)" = "$node" ] || continue
     cmd=$(tr '\0' ' ' < "/proc/$cpid/cmdline" 2>/dev/null)
-    case "$cmd" in *remotebuttons*|*iptv-worker*|*iptv-timeshift*) continue ;; esac
+    case "$cmd" in *remotebuttons*|*iptv-worker*|*iptv-timeshift*|*iptv-record-worker*) continue ;; esac
     printf "%s " "$cpid"
   done
 }
@@ -210,7 +212,14 @@ free_stuck_children() {
 
 # LG's Home back in its place, where Glasshouse Home has it. home.json is left
 # as it is, so the server takes the place again when it next starts.
+# Under test/test-tvwebctl.js, TVWEB_RELEASE is run instead: the TV's release
+# kills processes and writes beside the server, which on a CI runner is the
+# checkout (it left server/remotekeys-filter.js there).
 release_home() {
+  if [ -n "$TVWEB_RELEASE" ]; then
+    $TVWEB_RELEASE >/dev/null 2>&1
+    return 0
+  fi
   [ -x "$NODE" ] || return 0
   "$NODE" "$(dirname "$SELF")/lib/home-takeover.js" --release >/dev/null 2>&1
 }
@@ -380,8 +389,10 @@ case "$1" in
   rollback) rollback_app "$2" ;;
   # Before uninstalling: LG's Home screen layout back, and the input tiles added here off it.
   restore-home) "$NODE" "$(dirname "$SELF")/lib/homescreen.js" --restore ;;
-  # Before uninstalling: the remote's keys as LG has them.
-  restore-keys) "$NODE" "$(dirname "$SELF")/lib/remotekeys.js" --restore ;;
+  # Before uninstalling: the remote's keys, and its Quick Access keys, as LG has them.
+  restore-keys)
+    "$NODE" "$(dirname "$SELF")/lib/quickaccess.js" --restore
+    "$NODE" "$(dirname "$SELF")/lib/remotekeys.js" --restore ;;
   # LG's Home as the TV's Home again, and Glasshouse Home switched off.
   restore-glasshouse-home) "$NODE" "$(dirname "$SELF")/lib/home.js" --restore ;;
   status)

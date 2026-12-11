@@ -3,6 +3,7 @@
  * The socket carries the same text commands as LG's phone remote, framed by
  * its transport: WebSocket messages or a 32-bit big-endian length on Unix.
  */
+var msg = require('./say').msg;
 var net = require('net');
 var http = require('http');
 var crypto = require('crypto');
@@ -12,6 +13,7 @@ var lunaFn = null;
 var hasServiceFn = null;
 var authedFn = null;
 var connectFn = null;
+var onActivityFn = function () {};
 var config = {};
 var clients = [];
 var socket = null;
@@ -35,6 +37,7 @@ function init(opts) {
   hasServiceFn = opts.hasService || null;
   authedFn = opts.authed || null;
   connectFn = opts.connect || null;
+  onActivityFn = opts.onActivity || function () {};
   config = opts.config || {};
   retryMs = typeof opts.retryMs === 'number' ? opts.retryMs : RETRY_COOLDOWN_MS;
   nowFn = typeof opts.now === 'function' ? opts.now : Date.now;
@@ -191,12 +194,16 @@ function writeCommands(commands, cb) {
 function send(body, cb) {
   var checked = commandsFor(body);
   if (checked.error) return cb({ ok: false, error: checked.error });
-  if (!isEnabled()) return cb({ ok: false, error: 'pointer input is unavailable' });
+  if (!isEnabled()) return cb({ ok: false, error: msg('srv.pointer.unavailable', 'pointer input is unavailable') });
   if (socket) return writeCommands(checked.commands, function (err) {
     if (err) {
       console.error('pointer: socket write failed: ' + err.message);
       closeSocket();
-    } else closeAfterIdle();
+    } else {
+      closeAfterIdle();
+      // Network input bypasses the evdev events watched for the Magic Remote.
+      onActivityFn();
+    }
     cb(err ? { ok: false, error: err.message } : { ok: true, count: checked.commands.length });
   });
   if (!connecting && nowFn() < retryAfter) {

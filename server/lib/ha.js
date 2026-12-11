@@ -9,6 +9,8 @@ var msg = require('./say').msg;
 // Assistant without a second list to keep in step (Bokeh was missed once).
 var screensavers = require('./screensavers');
 var remotebuttons = require('./remotebuttons');
+var askQuestion = require('./ask');
+var haCamera = require('./hacamera');
 var topics = require('./topics');
 var names = require('./names');
 var hexColor = require('./util').hexColor;
@@ -94,6 +96,8 @@ var HA_ENTITIES = [
   // ({"condition":"partlycloudy","temp":14.2}) and Glasshouse Home shows it
   // as the weather badge next to the clock. See docs/dashboard/home.md.
   { id: 'weather', type: 'text', name: 'Weather Push', cat: 'controls' },
+  { id: 'home_info', type: 'text', name: 'Home Info Push', cat: 'controls' },
+  { id: 'home_board', type: 'text', name: 'Home Board Push', cat: 'controls' },
   { id: 'picture_mode', type: 'select', name: 'Picture Mode (Select)', cat: 'controls' },
   { id: 'energy_saving', type: 'select', name: 'Energy Saving Step', cat: 'controls' },
   { id: 'sound_output', type: 'select', name: 'Sound Output', cat: 'controls' },
@@ -114,6 +118,8 @@ var HA_ENTITIES = [
   { id: 'keyboard_enter', type: 'button', name: 'Keyboard Enter', cat: 'controls' },
   { id: 'keyboard_backspace', type: 'button', name: 'Keyboard Backspace', cat: 'controls' },
   { id: 'remote_button', type: 'event', name: 'Remote Button', cat: 'controls' },
+  { id: 'question_answer', type: 'event', name: 'Question Answer', cat: 'controls' },
+  { id: 'camera_answer', type: 'event', name: 'Camera Answer', cat: 'controls' },
   { id: 'play', type: 'button', name: 'Play', cat: 'controls' },
   { id: 'pause', type: 'button', name: 'Pause', cat: 'controls' },
   { id: 'play_pause', type: 'button', name: 'Play / Pause', cat: 'controls' },
@@ -140,6 +146,7 @@ var HA_ENTITIES = [
   { id: 'oled_logo_dimming', type: 'select', name: 'Logo Luminance Adjustment', cat: 'oled' },
   { id: 'oled_short_cycles', type: 'sensor', name: 'Compensation Cycles Completed', cat: 'oled' },
   { id: 'oled_refresher_cycles', type: 'sensor', name: 'Pixel Refresher Cycles Completed', cat: 'oled' },
+  { id: 'oled_gsr_stress_count', type: 'sensor', name: 'GSR Stress Events', cat: 'oled' },
   { id: 'oled_failure_alerts', type: 'sensor', name: 'Panel Maintenance Alerts', cat: 'oled' },
   { id: 'oled_asbl_dimmer', type: 'binary_sensor', name: 'ASBL Dimming Active', cat: 'oled' },
   { id: 'pixel_refresher_schedule', type: 'switch', name: 'Pixel Refresher on Next Standby', cat: 'oled' },
@@ -189,7 +196,9 @@ var HA_ENTITIES = [
   { id: 'logo_light', type: 'switch', name: 'Logo Light', cat: 'diagnostics' },
   { id: 'ad_blocker', type: 'switch', name: 'Ad Blocker', cat: 'diagnostics' },
   { id: 'tvweb_version', type: 'sensor', name: 'tvweb Version', cat: 'diagnostics' },
-  { id: 'server_update', type: 'update', name: 'Server Update', cat: 'diagnostics' }
+  { id: 'server_update', type: 'update', name: 'Server Update', cat: 'diagnostics' },
+  // Only published with a separate custom integration installed - see buildEntities.
+  { id: 'media_player', type: 'media_player', name: 'Media Player', cat: 'controls' }
 ];
 
 /*
@@ -444,7 +453,7 @@ var HDMI_DIAG_ONLY = {
       oled_hours_until_compensation: 1, oled_compensation_status: 1,
       oled_hours_since_refresher: 1,
       oled_hours_until_refresher: 1, oled_refresher_status: 1,
-      oled_short_cycles: 1, oled_refresher_cycles: 1,
+      oled_short_cycles: 1, oled_refresher_cycles: 1, oled_gsr_stress_count: 1,
       oled_failure_alerts: 1, oled_asbl_dimmer: 1,
       oled_cell_type: 1, tcon_firmware: 1,
       oled_screen_shift: 1, oled_logo_dimming: 1,
@@ -481,6 +490,179 @@ function powerTimerPayload(topic, which, name, icon) {
     state_off: 'OFF',
     icon: icon
   };
+}
+
+/*
+ * Discovery payload for the separate mqtt_universal_media_player integration
+ * (see buildEntities). Its command and state topics are this server's own -
+ * the integration reads whichever topics and JSON keys a discovery message
+ * names, so there is no fixed topic convention to match.
+ *
+ * Each source is tagged with which doControl action selects it: an input
+ * (HDMI, Live TV) through the "input" key most entities already use, an app
+ * through "launch_app". Home Assistant sends that key's own name on the
+ * command topic when the owner picks that source, so the bridge's command
+ * handler can pass it straight to doControl without guessing which one a
+ * given id is.
+ */
+function mediaPlayerConfig(opts, topic) {
+  var iconBaseUrl = opts.iconBaseUrl;
+  /*
+   * The icon server (see iconserver.js) answers by app id, including an
+   * input's own app (names.inputAppId: "hdmi1" -> "com.webos.app.hdmi1") - an
+   * input without a matching installed app just 404s there, the same as it
+   * would for the existing Launch App select's app_icons.
+   */
+  function iconUrl(appId) {
+    return (iconBaseUrl && APP_ID_RE.test(appId)) ? iconBaseUrl + appId + '.png' : undefined;
+  }
+
+  var seenNames = {}, sources = [], browseInputs = [], browseApps = [];
+  function addSource(id, name, key, icon) {
+    if (seenNames[name]) return;
+    seenNames[name] = true;
+    var item = { id: id, name: name };
+    if (key) item.key = key;
+    sources.push(item);
+    (key ? browseApps : browseInputs).push(icon ? { id: id, name: name, image: icon } : { id: id, name: name });
+  }
+  var inputNames = inputSourceNames(opts.inputNames);
+  Object.keys(inputNames).forEach(function (id) {
+    addSource(id, inputNames[id], null, iconUrl(names.inputAppId(id)));
+  });
+  var appsById = appNames(opts.installedApps);
+  Object.keys(appsById).forEach(function (id) {
+    addSource(id, appsById[id], 'launch_app', iconUrl(id));
+  });
+  // IPTV is not an app of the TV's: its source opens its guide on Glasshouse Home, where there is a lineup.
+  if ((opts.channels || []).length) addSource('iptv', 'IPTV', 'openInternetTv');
+
+  /*
+   * Sound Mode (Standard, Cinema, Sports...), from the same lgsettings row the
+   * native Sound Mode select already uses.
+   */
+  var soundModeRow = (opts.lgRows || []).filter(function (r) { return r.id === 'soundMode'; })[0];
+  var soundModes = soundModeRow && soundModeRow.choices
+    ? soundModeRow.choices.map(function (c) { return { id: c.value, name: c.label }; })
+    : [];
+  // IPTV's lineup, { id: 'playlist:key', name, image }: its own folder of the media browser.
+  var channels = opts.channels || [];
+  // Picking a channel needs play_media, which then also carries the apps of the browser (tvweb.js).
+  function withPlayMedia(commands) {
+    if (channels.length) commands.play_media = { key: 'playMedia' };
+    return commands;
+  }
+
+  var config = {
+    platform: 'mqtt_universal_media_player',
+    device_class: 'tv',
+    state_topic: topic.state('media_player'),
+    command_topic: topic.command('media_player'),
+    // The one way to reach the TV once it is asleep, for the integration's own
+    // Wake-on-LAN: the command topic has nobody listening then.
+    mac: opts.mac || undefined,
+    commands: withPlayMedia({
+      power: { key: 'power' },
+      volume_set: { key: 'volume' },
+      // The step is sent back verbatim, so doControl's own volumeStep takes it with no translation.
+      volume_step: { key: 'volumeStep', up: 1, down: -1 },
+      mute: { key: 'mute' },
+      source: { key: 'input' },
+      // The TV's Sound Mode row (soundMode).
+      sound_mode: { key: 'soundMode' },
+      play: { key: 'playback', value: 'play' },
+      pause: { key: 'playback', value: 'pause' },
+      stop: { key: 'playback', value: 'stop' },
+      // Shown as the skip-forward/skip-back buttons; this remote has no
+      // track concept, so they change the channel up and down like its CH keys.
+      next: { key: 'channel', value: 'up' },
+      previous: { key: 'channel', value: 'down' }
+      // Display Panel and Screen Notification already cover the screen
+      // switch and notify the media_player integration would otherwise add.
+    }),
+    sources: sources,
+    sound_modes: soundModes,
+    // Same ids as "sources" - picking a browsed item with no play_media
+    // command falls back to selecting the source of that id.
+    browse: [
+      { name: 'Inputs', type: 'source', items: browseInputs },
+      { name: 'Apps', type: 'app', items: browseApps }
+    ].concat(channels.length ? [{ name: 'Channels', type: 'channel', items: channels }] : []),
+    icon: 'mdi:television'
+  };
+  return config;
+}
+
+/*
+ * The media_player integration reads its state as flat JSON fields, not
+ * value_templates over telemetry - see mediaPlayerConfig. Built from the same
+ * publish telemetry already computed, so this costs no extra reads.
+ */
+function mediaPlayerState(pub, iconBaseUrl, channel) {   // channel: { name, logoUrl } of IPTV playing
+  pub = pub || {};
+  var media = pub.media || {};
+  /*
+   * telemetry's media.state is 'idle' whenever nothing is actively playing,
+   * which is most of the time an app is simply open (its own menus, a paused
+   * splash screen) - showing that as literally "idle" read as "no activity"
+   * in Home Assistant's media card for an app the owner is using. Only
+   * playing/paused/buffering carry real information here; everything else,
+   * idle included, means the TV is just on.
+   */
+  var mediaState = media.state === 'playing' || media.state === 'paused' || media.state === 'buffering'
+    ? media.state : 'on';
+  var appId = pub.app_id || '';
+  var out = {
+    power: !pub.tvOff,
+    state: pub.tvOff ? 'off' : mediaState,
+    volume: typeof pub.volume === 'number' ? pub.volume : null,
+    muted: typeof pub.muted === 'boolean' ? pub.muted : null,
+    // IPTV plays inside Home, which would otherwise show as the source.
+    source: channel ? 'IPTV' : (pub.input_source || pub.app || null),
+    // The TV's own Sound Mode (Standard, Cinema...) - see mediaPlayerConfig.
+    // IPTV lists its channels in the selector in place of the sound modes (the integration's sound_mode_list).
+    sound_mode: channel ? (channel.id || null) : ((pub.lgs && pub.lgs.soundMode) || null),
+    sound_mode_list: channel ? 'channels' : null,
+    // The sound mode in use, which the channel list in the selector hides.
+    sound_mode_current: (pub.lgs && pub.lgs.soundMode) || null,
+    app_name: channel ? 'IPTV' : (pub.display_title || pub.app_name || pub.app || ''),
+    app_id: appId,
+    // The IPTV channel playing full screen, when there is one.
+    media_title: channel ? channel.name : null,
+    media_channel: channel ? channel.name : null,
+    // Always sent, null when there is none: the integration merges each state
+    // into the last, so a field left out would keep the last channel's value.
+    // false while IPTV plays and live TV cannot be paused, null otherwise.
+    pausable: channel ? channel.pausable === true : null,
+    // IPTV has no stop.
+    stoppable: channel ? false : null,
+    media_content_type: null,
+    media_series_title: null,
+    media_duration: null,
+    media_position: null,
+    media_position_updated_at: null,
+    media_image_url: channel && channel.logoUrl ? channel.logoUrl
+      : (iconBaseUrl && APP_ID_RE.test(appId)) ? iconBaseUrl + appId + '.png' : ''
+  };
+  if (channel) {
+    // Home Assistant's media card shows a TV show's title under the media
+    // title, and the position and length as a progress bar.
+    var prog = channel.programme;
+    if (prog) {
+      out.media_content_type = 'tvshow';
+      out.media_series_title = prog.title + ' (' + clock(prog.start) + '-' + clock(prog.end) + ')';
+      out.media_duration = Math.round((prog.end - prog.start) / 1000);
+      out.media_position = Math.max(0, Math.round((channel.at - prog.start) / 1000));
+      out.media_position_updated_at = Math.round(channel.at / 1000);
+    }
+  }
+  return out;
+}
+
+// HH:MM of a time in ms, on the TV's own clock.
+function clock(ms) {
+  var d = new Date(ms);
+  return (d.getHours() < 10 ? '0' : '') + d.getHours() + ':' + (d.getMinutes() < 10 ? '0' : '') + d.getMinutes();
 }
 
 function buildEntities(opts) {
@@ -965,6 +1147,28 @@ function buildEntities(opts) {
         }
       },
       {
+        // Lines under Glasshouse Home's clock (lib/home.js, setHomeInfo).
+        type: 'text', id: 'home_info',
+        payload: {
+          name: 'Home Info Push',
+          command_topic: topic.command('homeInfo'),
+          icon: 'mdi:information-outline',
+          mode: 'text',
+          entity_category: 'config'
+        }
+      },
+      {
+        // A titled board of lines beside them, as the day's matches (setHomeBoard).
+        type: 'text', id: 'home_board',
+        payload: {
+          name: 'Home Board Push',
+          command_topic: topic.command('homeBoard'),
+          icon: 'mdi:scoreboard-outline',
+          mode: 'text',
+          entity_category: 'config'
+        }
+      },
+      {
         type: 'sensor', id: 'oled_panel_hours',
         payload: {
           name: 'OLED Panel Hours',
@@ -1085,6 +1289,17 @@ function buildEntities(opts) {
           name: 'OLED Refresher Cycles Completed',
           state_topic: topic.telemetry,
           value_template: '{{ value_json.oled.refresher_cycles if value_json.oled and value_json.oled.refresher_cycles is not none else none }}',
+          state_class: 'total_increasing',
+          entity_category: 'diagnostic',
+          icon: 'mdi:counter'
+        }
+      },
+      {
+        type: 'sensor', id: 'oled_gsr_stress_count',
+        payload: {
+          name: 'OLED GSR Stress Events',
+          state_topic: topic.telemetry,
+          value_template: '{{ value_json.oled.gsr_stress_count if value_json.oled and value_json.oled.gsr_stress_count is not none else none }}',
           state_class: 'total_increasing',
           entity_category: 'diagnostic',
           icon: 'mdi:counter'
@@ -1450,6 +1665,28 @@ function buildEntities(opts) {
         }
       },
       {
+        // The answer to a question sent to command/ask (lib/ask.js); the
+        // option chosen is the event's "choice" attribute.
+        type: 'event', id: 'question_answer',
+        payload: {
+          name: 'Question Answer',
+          state_topic: topic.eventsAsk,
+          event_types: askQuestion.EVENT_TYPES,
+          icon: 'mdi:help-box-outline'
+        }
+      },
+      {
+        // What became of a camera card sent to command/haCamera
+        // (lib/hacamera.js); a button pressed is the event's "choice".
+        type: 'event', id: 'camera_answer',
+        payload: {
+          name: 'Camera Answer',
+          state_topic: topic.eventsHaCamera,
+          event_types: haCamera.EVENT_TYPES,
+          icon: 'mdi:doorbell-video'
+        }
+      },
+      {
         type: 'button', id: 'play',
         payload: {
           name: 'Play',
@@ -1627,12 +1864,28 @@ function buildEntities(opts) {
   entities.push({
     type: 'binary_sensor', id: 'power',
     payload: {
+      // The status topic, not telemetry's tvOff: it says off the moment the TV
+      // switches off, ahead of the telemetry, and asleep once the will has
+      // set it. "offline", a server that is gone, makes Power unavailable.
       name: 'Power',
-      state_topic: topic.telemetry,
-      value_template: '{{ "OFF" if value_json.tvOff else "ON" }}',
+      state_topic: topic.status,
+      value_template: '{{ "ON" if value == "online" else "OFF" }}',
       device_class: 'power'
     }
   });
+
+  /*
+   * A real media_player card: Home Assistant's own MQTT integration has no
+   * media_player platform, so this needs a separate custom integration
+   * (grzegorz914/homeassistant-mqtt-media-player) that takes one discovery
+   * message naming arbitrary topics and JSON keys. Off unless a TV owner
+   * installs that integration and turns it on in config.json - without it
+   * installed, Home Assistant ignores a platform it does not recognise, but
+   * there is no reason to publish an entity most owners cannot use.
+   */
+  if (opts.universalMediaPlayer) {
+    entities.push({ type: 'media_player', id: 'media_player', payload: mediaPlayerConfig(opts, topic) });
+  }
 
   entities = entities.concat(lgSettingEntities(opts.lgRows, topic));
 
@@ -1670,6 +1923,20 @@ var CONTROL_TYPES = { 'switch': 1, 'select': 1, 'number': 1, 'button': 1, 'text'
  */
 function withAvailability(item, statusTopic) {
   var conf = item.payload;
+  if (item.type === 'media_player') {
+    /*
+     * The integration reads the payloads literally, with no
+     * availability_template. Off (Active Standby), asleep and offline all
+     * read as not available, so the card shows off from the status topic as
+     * soon as Power does, with only power left and Wake-on-LAN to switch it
+     * on (the integration keeps it available for that when it has the TV's
+     * MAC address).
+     */
+    conf.availability_topic = statusTopic;
+    conf.payload_available = 'online';
+    conf.payload_not_available = ['off', 'asleep', 'offline'];
+    return conf;
+  }
   var template = CONTROL_TYPES[item.type] || AWAKE_ONLY[item.id]
     ? "{{ 'online' if value in ['online', 'off'] else 'offline' }}"
     : "{{ 'offline' if value == 'offline' else 'online' }}";
@@ -1776,6 +2043,8 @@ function filterWithholds(entities, opts) {
     withhold(byId('oled_short_cycles', 'oled_refresher_cycles', 'oled_failure_alerts'));
   }
 
+  if (caps.hasGsrStressCount === false) withhold(byId('oled_gsr_stress_count'));
+
   if (!caps.hasCell) withhold(byId('oled_cell_type', 'tcon_firmware'));
 
   if (!caps.hasHdmiProc) {
@@ -1856,5 +2125,6 @@ module.exports = {
   clearRetired: clearRetired,
   buildEntities: buildEntities,
   filterWithholds: filterWithholds,
-  defaultEntityId: defaultEntityId
+  defaultEntityId: defaultEntityId,
+  mediaPlayerState: mediaPlayerState
 };

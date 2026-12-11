@@ -37,6 +37,12 @@ function version(src) {
 }
 
 function releases() {
+  const from = process.env.UPGRADE_FROM;
+  if (from) {
+    if (!/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(from)) throw new Error('UPGRADE_FROM must be a version tag');
+    git(['rev-parse', '--verify', 'refs/tags/' + from]);
+    return [from];
+  }
   const latest = git(['describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*', 'HEAD']);
   return latest === OLDEST ? [latest] : [OLDEST, latest];
 }
@@ -73,6 +79,23 @@ function installWith(tag, work, tarball, ver, want) {
   // The release as a TV has it installed: its updater runs from here.
   child.execSync(`git archive ${tag} server | tar -x -C "${dir}"`, { cwd: ROOT });
   child.execSync(`cp -R "${path.join(dir, 'server')}/." "${installDir}"`);
+  const oldSettings = {
+    'config.json': Buffer.from(JSON.stringify({ allowControl: true, host: '127.0.0.1', port: 8080, update: { check: false } })),
+    'home.json': Buffer.from(JSON.stringify({ view: 'alternative', showClock: false, wallShuffleMinutes: 15,
+      order: { app: ['netflix','youtube.leanback.v4'], dev: ['HDMI_2','HDMI_1'] } })),
+    'local-weather-place.json': Buffer.from(JSON.stringify({ name: 'Wien', label: 'Wien', lat: 48.21, lon: 16.37 })),
+    'home-wallpaper.json': Buffer.from('{"choice":"own"}'),
+    'home-wallpaper-uploads/morning.jpg': fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'home-wallpaper.jpg')),
+    'home-theme.json': Buffer.from(JSON.stringify({ version: 1, source: 'Test.zip', revision: '0123456789abcdef',
+      manifest: { format: 1, name: 'Existing Hearth theme', colors: { theme: 'teal' } }, files: {} }))
+  };
+  if (process.env.UPGRADE_FROM) {
+    for (const [file, bytes] of Object.entries(oldSettings)) {
+      const target = path.join(installDir, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, bytes);
+    }
+  }
   fs.writeFileSync(path.join(bin, 'curl'), FAKE_CURL, { mode: 0o755 });
   // The updater finds tar where it finds curl.
   fs.symlinkSync(child.execSync('command -v tar', { encoding: 'utf8', shell: '/bin/sh' }).trim(), path.join(bin, 'tar'));
@@ -88,6 +111,17 @@ function installWith(tag, work, tarball, ver, want) {
       if (!r || !r.ok || !r.updated) return resolve(tag + ': refused - ' + ((r && (r.error || r.note)) || 'no answer'));
       const got = fs.readFileSync(path.join(installDir, 'tvweb.js'), 'utf8');
       if (got !== want) return resolve(tag + ': installed a tvweb.js that is not this tree\'s');
+      if (process.env.UPGRADE_FROM) {
+        for (const [file, bytes] of Object.entries(oldSettings)) {
+          const target = path.join(installDir, file);
+          if (!fs.existsSync(target) || !bytes.equals(fs.readFileSync(target))) {
+            return resolve(tag + ': changed or removed existing state ' + file);
+          }
+        }
+        for (const module of ['backup-state.js', 'home-theme.js']) {
+          if (!fs.existsSync(path.join(installDir, 'lib', module))) return resolve(tag + ': missing fork module ' + module);
+        }
+      }
       resolve(null);
     });
   });

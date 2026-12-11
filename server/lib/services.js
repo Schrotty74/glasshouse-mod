@@ -80,6 +80,43 @@ var CATALOG = [
     desc: msg('srv.service.remotelogger.desc', 'Ships system log messages to remote servers.')
   },
   /*
+   * LG's usage logger (com.webos.service.logger). Its rule.json in
+   * /etc/palm/service-logger/rules runs scripts that write the apps opened,
+   * game consoles on HDMI, first-use and screen details into the system log
+   * with PmLogCtl. It opens no network socket, and only its own rules call it:
+   * stopped on a B4 (webOS 10.3.2), apps, inputs and the Game Dashboard
+   * opened as before (#1977).
+   */
+  {
+    id: 'servicelogger',
+    bin: 'service-logger',
+    title: msg('srv.service.servicelogger', 'LG Usage Logger'),
+    unit: 'service-logger.service',
+    upstart: null,
+    badge: msg('srv.service.badge.ram', '{mb} MB RAM', { mb: '2.9' }),
+    desc: msg('srv.service.servicelogger.desc', 'Writes the apps you open, game consoles on HDMI and the TV\'s first-use details into its system log, which LG\'s uploaders can send on. Nothing else on the TV needs it.')
+  },
+  /*
+   * LG's account client. Settings waits for its getLoginUserData before it
+   * shows, which took 6.8 to over 30 s with LG's servers blocked and an
+   * account signed in (an OLED77B46LA, webOS 10.3.2): off, Settings showed
+   * after 1.6 s rather than 8.1 s (#1456). It is held down by LG's own block
+   * list, which run-service reads at each start on webOS 10, so a call to it
+   * fails at once. A stub over its program instead left the call waiting
+   * past 90 s on a C2 (webOS 9.2.2), which has no such list, so it is not
+   * offered there.
+   */
+  {
+    id: 'accountmanager',
+    bin: 'accountmanager',
+    title: msg('srv.service.accountmanager', 'LG Account'),
+    unit: null,
+    upstart: null,
+    blocked: 'com.webos.service.accountmanager',
+    badge: msg('srv.service.badge.ram', '{mb} MB RAM', { mb: '2.3' }),
+    desc: msg('srv.service.accountmanager.desc', 'Keeps the TV signed in to an LG account. Settings waits for it before it opens, for up to 30 s where LG\'s servers are blocked. Off, anything that needs the LG account, such as signing in, ThinQ and the LG Content Store, stops working.')
+  },
+  /*
    * Started by the service hub whenever something calls it (Type=dynamic in
    * /usr/share/dbus-1/system-services), with no unit to stop or mask, so it is
    * held down by mounting a program that exits at once over its own: the hub
@@ -158,6 +195,52 @@ var transientDir = '/run/systemd/transient';
 var stubRoot = '';
 var mountsPath = '/proc/mounts';
 var run = execFile;
+var systemctlOverride = undefined;
+var runningFn = null;
+var killFn = null;
+var stopWaitMs = 500;
+
+// LG's list of services run-service refuses to start (webOS 10).
+var BLOCK_FILE = '/var/preferences/servicemanager/blocked-services.json';
+var RUN_SERVICE = '/usr/bin/run-service';
+var SERVICE_FILES = '/usr/share/luna-service2/services.d/';
+
+function blockFile() { return stubRoot + BLOCK_FILE; }
+
+function readBlockList() {
+  var data = null;
+  try { data = JSON.parse(fs.readFileSync(blockFile(), 'utf8')); } catch (e) { data = null; }
+  if (!data || typeof data !== 'object') data = {};
+  if (!Array.isArray(data.blockedServices)) data.blockedServices = [];
+  return data;
+}
+
+// Adds or removes a name, keeping LG's own entries and anything else in the file.
+function setBlocked(names, on) {
+  var data = readBlockList();
+  var list = data.blockedServices.filter(function (n) { return names.indexOf(n) === -1; });
+  if (on) list = list.concat(names);
+  // Nothing to take off: the file is left as LG wrote it.
+  if (!on && list.length === data.blockedServices.length) return true;
+  data.blockedServices = list;
+  try {
+    var dir = path.dirname(blockFile());
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, 493);
+    fs.writeFileSync(blockFile(), JSON.stringify(data), 'utf8');
+    return true;
+  } catch (e) {
+    console.error('services: could not write LG\'s service block list: ' + e.message);
+    return false;
+  }
+}
+
+function isBlocked(item) { return readBlockList().blockedServices.indexOf(item.blocked) !== -1; }
+
+// For the uninstall: every name this server may have put on LG's block list taken off it.
+function releaseBlocked() {
+  var names = CATALOG.filter(function (item) { return item.blocked; }).map(function (item) { return item.blocked; });
+  if (fs.existsSync(blockFile())) setBlocked(names, false);
+}
 
 function stubFile() { return path.join(stateDir, 'service-stub'); }
 function stubTarget(item) { return stubRoot + item.stub; }
@@ -178,17 +261,26 @@ function writeStubFile() {
   } catch (e) { return false; }
 }
 
+function listRunning() {
+  return runningFn ? runningFn() : runningPrograms();
+}
+
+function sendSignal(pid, sig) {
+  if (killFn) return killFn(pid, sig);
+  process.kill(pid, sig);
+}
+
 // Answers once they have gone, so the list read straight after the switch shows it stopped.
 function stopPrograms(item, cb) {
   var tries = 0;
   (function signal() {
-    var pids = runningPrograms()[item.bin] || [];
+    var pids = listRunning()[item.bin] || [];
     if (!pids.length || tries > 6) return cb();
     pids.forEach(function (pid) {
-      try { process.kill(pid, tries === 6 ? 'SIGKILL' : 'SIGTERM'); } catch (e) {}
+      try { sendSignal(pid, tries === 6 ? 'SIGKILL' : 'SIGTERM'); } catch (e) {}
     });
     tries++;
-    setTimeout(signal, 500);
+    setTimeout(signal, stopWaitMs);
   })();
 }
 
@@ -250,7 +342,7 @@ function enforce() {
     var pids = item.bin && procs[item.bin];
     if (!pids || disabled.indexOf(item.id) === -1) return;
     console.log('services: ' + item.id + ' was running while switched off, stopping it');
-    if (systemctl && item.unit) execFile(systemctl, ['stop', item.unit], function () {});
+    if (systemctl && item.unit) execFile(systemctl, ['stop', '--no-block', item.unit], function () {});
     if (initctl && item.upstart) execFile(initctl, ['stop', item.upstart], function () {});
     setTimeout(function () {
       var left = runningPrograms()[item.bin] || [];
@@ -265,6 +357,7 @@ function startEnforcing() {
 }
 
 function getSystemctl() {
+  if (systemctlOverride !== undefined) return systemctlOverride;
   if (fs.existsSync('/bin/systemctl')) return '/bin/systemctl';
   if (fs.existsSync('/usr/bin/systemctl')) return '/usr/bin/systemctl';
   return null;
@@ -334,7 +427,8 @@ function syncBootScript(disabledList) {
     if (disabledList.indexOf(item.id) !== -1) {
       if (item.unit) {
         lines.push('  ln -sf /dev/null "/run/systemd/transient/' + item.unit + '"');
-        lines.push('  systemctl stop "' + item.unit + '" 2>/dev/null');
+        // Not waited for: one that ignores SIGTERM held the rest back for systemd's 90 s.
+        lines.push('  systemctl stop --no-block "' + item.unit + '" 2>/dev/null');
       }
       if (item.upstart) {
         upstartJobs.push(item.upstart);
@@ -363,6 +457,9 @@ function syncBootScript(disabledList) {
 
 function serviceExists(item, systemctl, initctl) {
   if (item.stub) return fs.existsSync(stubTarget(item));
+  if (item.blocked) {
+    return fs.existsSync(stubRoot + RUN_SERVICE) && fs.existsSync(stubRoot + SERVICE_FILES + item.blocked + '.service');
+  }
   if (systemctl && item.unit) {
     if (fs.existsSync('/etc/systemd/system/' + item.unit) ||
         fs.existsSync('/lib/systemd/system/' + item.unit) ||
@@ -386,6 +483,11 @@ function init(options) {
   if (options && options.stubRoot !== undefined) stubRoot = options.stubRoot;
   if (options && options.mounts) mountsPath = options.mounts;
   if (options && options.run) run = options.run;
+  systemctlOverride = options && options.systemctl !== undefined ? options.systemctl : undefined;
+  if (options && options.transientDir) transientDir = options.transientDir;
+  runningFn = options && typeof options.running === 'function' ? options.running : null;
+  killFn = options && typeof options.kill === 'function' ? options.kill : null;
+  stopWaitMs = options && typeof options.stopWaitMs === 'number' ? options.stopWaitMs : 500;
   if (options && options.initDir) {
     initScriptPath = path.join(options.initDir, path.basename(initScriptPath));
     oldInitScriptPath = path.join(options.initDir, path.basename(oldInitScriptPath));
@@ -412,6 +514,10 @@ function init(options) {
   syncBootScript(disabled);
   CATALOG.forEach(function (item) {
     if (item.stub && disabled.indexOf(item.id) !== -1 && fs.existsSync(stubTarget(item))) stub(item, function () {});
+    // Kept on LG's list, should anything have taken it off.
+    if (item.blocked && disabled.indexOf(item.id) !== -1 && serviceExists(item) && !isBlocked(item)) {
+      if (setBlocked([item.blocked], true)) stopPrograms(item, function () {});
+    }
   });
 
   var systemctl = getSystemctl();
@@ -460,7 +566,7 @@ function getServices(cb) {
   var systemctl = getSystemctl();
   var initctl = getInitctl();
 
-  var stubbable = CATALOG.some(function (item) { return item.stub && !item.hidden && serviceExists(item); });
+  var stubbable = CATALOG.some(function (item) { return (item.stub || item.blocked) && !item.hidden && serviceExists(item); });
   if (!systemctl && !initctl && !stubbable) {
     return cb({ ok: true, supported: false, services: [] });
   }
@@ -548,7 +654,7 @@ function switchService(id, disabled, cb, hiddenToo) {
 
   var systemctl = getSystemctl();
   var initctl = getInitctl();
-  if (!systemctl && !initctl && !catItem.stub) {
+  if (!systemctl && !initctl && !catItem.stub && !catItem.blocked) {
     return cb({ ok: false, error: msg('srv.service.unsupported', 'Service management is not supported on this platform') });
   }
 
@@ -562,6 +668,14 @@ function switchService(id, disabled, cb, hiddenToo) {
   }
   writeDisabledList(list);
 
+  if (catItem.blocked) {
+    if (!setBlocked([catItem.blocked], !!disabled)) {
+      return cb({ ok: false, error: msg('srv.service.stubFailed', 'The TV did not allow the change') });
+    }
+    // Back on, the next call starts it.
+    if (!disabled) return cb({ ok: true, id: id, disabled: false, running: false });
+    return stopPrograms(catItem, function () { cb({ ok: true, id: id, disabled: true, running: false }); });
+  }
   if (catItem.stub) {
     return (disabled ? stub : unstub)(catItem, function (ok) {
       if (!ok) return cb({ ok: false, error: msg('srv.service.stubFailed', 'The TV did not allow the change') });
@@ -574,8 +688,17 @@ function switchService(id, disabled, cb, hiddenToo) {
         if (!fs.existsSync(transientDir)) fs.mkdirSync(transientDir, 493);
         if (!fs.existsSync(maskFile)) fs.symlinkSync('/dev/null', maskFile);
       } catch (e) {}
-      execFile(systemctl, ['daemon-reload'], function () {
-        execFile(systemctl, ['stop', catItem.unit], function () {
+      /*
+       * Not waited for where the program is known: service-logger ignores
+       * SIGTERM, so systemd held the stop for its 90 s timeout before killing
+       * it, and the switch showed Updating all that time (a C2, webOS 9.2.2).
+       * stopPrograms ends it with SIGKILL after a few seconds instead.
+       */
+      run(systemctl, ['daemon-reload'], function () {
+        run(systemctl, catItem.bin ? ['stop', '--no-block', catItem.unit] : ['stop', catItem.unit], function () {
+          if (catItem.bin) {
+            return stopPrograms(catItem, function () { cb({ ok: true, id: id, disabled: true, running: false }); });
+          }
           cb({ ok: true, id: id, disabled: true, running: false });
         });
       });
@@ -583,8 +706,8 @@ function switchService(id, disabled, cb, hiddenToo) {
       try {
         if (fs.existsSync(maskFile)) fs.unlinkSync(maskFile);
       } catch (e) {}
-      execFile(systemctl, ['daemon-reload'], function () {
-        execFile(systemctl, ['start', catItem.unit], function () {
+      run(systemctl, ['daemon-reload'], function () {
+        run(systemctl, ['start', catItem.unit], function () {
           cb({ ok: true, id: id, disabled: false, running: true });
         });
       });
@@ -621,5 +744,6 @@ module.exports = {
   isDisabled: isDisabled,
   available: available,
   stubTargets: stubTargets,
+  releaseBlocked: releaseBlocked,
   startEnforcing: startEnforcing
 };

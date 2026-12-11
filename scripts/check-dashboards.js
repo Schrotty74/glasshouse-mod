@@ -179,6 +179,58 @@ async function visitAll(browser, jobs, problems) {
   await Promise.all([worker(), worker(), worker(), worker()]);
 }
 
+// Import and restore are exercised against the real HTTP handlers in test-home-theme.js.
+async function visitHomeHearth(browser, base, problems) {
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push((e.stack || e.message).split('\n').slice(0, 3).join(' | ')));
+  const image = fs.readFileSync(path.join(ASSETS, 'dashboard-app', 'assets', 'icon130.png'));
+  const layout = { rows: ['app','dev'], order: { app: ['one'], dev: [], ch: [] },
+    hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true,
+    wallAnim: 'off', colours: { text: '#ece7df', accent: '#e9ad55' }, tileHighlight: '#334455' };
+  const makeTheme = { revision: '0123456789abcdef', name: 'Theme test',
+    colours: { text: '#112233', bg: '#223344' },
+    wallpaper: { urls: ['/api/home/theme/file?path=first.jpg','/api/home/theme/file?path=second.jpg'], shuffle: true, intervalSec: 30 } };
+  const wallpapers = { available: true, choice: 'own', revision: 'base',
+    slots: { morning: true, afternoon: true, evening: true, night: true } };
+  let theme = null;
+  await page.route('**/api/home/**', route => {
+    const url = new URL(route.request().url()), pathname = url.pathname;
+    if (pathname === '/api/home/theme/file' || pathname === '/api/home/wallpaper') {
+      return route.fulfill({ contentType: 'image/png', body: image });
+    }
+    const body = pathname.endsWith('/catalogue') ? { ok: true, layout, theme,
+      apps: [{ id: 'one', title: 'One' }], devices: [], channels: [], sources: { channels: 0 },
+      order: { app: ['one'], dev: [], ch: [] }, wallpapers, layoutVersion: theme ? 'theme' : 'base'
+    } : { ok: true, wallpapers, layoutVersion: theme ? 'theme' : 'base' };
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+  });
+  const imageShown = fragment => page.waitForFunction(url =>
+    [...document.querySelectorAll('#wall .layer')].some(el => el.style.opacity !== '0' && el.style.backgroundImage.includes(url)),
+    fragment, { timeout: 5000 }).catch(async () => {
+    const layers = await page.locator('#wall .layer').evaluateAll(nodes => nodes.map(n => [n.style.opacity, n.style.backgroundImage]));
+    throw new Error('Expected visible ' + fragment + '; found ' + JSON.stringify(layers) + '; errors: ' + errors.join('; '));
+  });
+  async function reloadHome() {
+    const reply = page.waitForResponse(r => r.url().includes('/api/home/catalogue'));
+    await page.evaluate(() => document.dispatchEvent(new Event('webOSRelaunch')));
+    await reply;
+  }
+  try {
+    await page.goto(base + '/assets/home.html');
+    await imageShown('/api/home/wallpaper?slot=');
+    theme = makeTheme;
+    await reloadHome();
+    await imageShown('/api/home/theme/file?path=');
+    const bg = await page.locator('#stage').evaluate(el => getComputedStyle(el).backgroundColor);
+    if (bg !== 'rgb(34, 51, 68)') problems.push('Hearth did not apply its background colour: ' + bg);
+    theme = null;
+    await reloadHome();
+    await imageShown('/api/home/wallpaper?slot=');
+    if (errors.length) problems.push('Hearth rendering: ' + errors.join('; '));
+  } finally { await page.close(); }
+}
+
 async function visitHomePicture(browser, base, problems) {
   const page = await browser.newPage();
   page.on('pageerror', e => problems.push('Home picture: ' + e.message));
@@ -280,6 +332,49 @@ async function visitHomePicture(browser, base, problems) {
 // The weather badge: Home Assistant's last push or Open-Meteo's, brought by the heartbeat.
 // The input bar over a Home screen: the input last watched is under it, not
 // on screen, so OK on it switches to it rather than closing the bar.
+// Stepping with the arrows switches a second after the last step, or, with
+// Switch only on OK, not until OK (#1532).
+async function visitInputBarSwitchOnOk(browser, base, problems) {
+  for (const onOk of [false, true]) {
+    const name = 'Input bar, ' + (onOk ? 'switch only on OK' : 'switch after a step') + ': ';
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+    page.on('pageerror', e => problems.push(name + e.message));
+    await page.clock.install();
+    await page.addInitScript(() => {
+      window.launches = [];
+      window.PalmServiceBridge = function () {};
+      window.PalmServiceBridge.prototype.call = function (uri, body) { window.launches.push(JSON.parse(body).id); };
+      window.close = function () { window.closed = true; };
+    });
+    await page.route('http://localhost:8080/**', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+      if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: 'input', port: 2, devices: ['hdmi2'], behindHome: false } });
+      if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: { ok: true, layout: onOk ? { inputBarSwitchOnOk: true } : {}, order: { dev: ['hdmi1', 'hdmi2'] },
+        devices: [{ id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 }, { id: 'hdmi2', name: 'Mac', input: 'hdmi2', port: 2 }] } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(base + '/assets/inputbar-app/index.html');
+      await page.waitForSelector('.tile.focus');
+      await page.clock.runFor(500);
+      await page.keyboard.press('ArrowLeft');
+      await page.clock.runFor(1500);
+      const afterStep = await page.evaluate(() => window.launches.slice());
+      if (!onOk && afterStep.indexOf('com.webos.app.hdmi1') === -1) problems.push(name + 'did not switch a second after the step');
+      if (onOk && afterStep.length) problems.push(name + 'switched without OK: ' + afterStep.join(', '));
+      if (onOk) {
+        await page.keyboard.press('Enter');
+        await page.clock.runFor(100);
+        const afterOk = await page.evaluate(() => window.launches.slice());
+        if (afterOk.indexOf('com.webos.app.hdmi1') === -1) problems.push(name + 'OK did not switch');
+      }
+    } finally {
+      await page.close();
+    }
+  }
+}
+
 async function visitInputBarBehindHome(browser, base, problems) {
   for (const behindHome of [true, false]) {
     const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
@@ -295,13 +390,21 @@ async function visitInputBarBehindHome(browser, base, problems) {
       const url = new URL(route.request().url());
       if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
       if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: 'input', port: 2, devices: ['hdmi2'], behindHome } });
-      if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: { ok: true, layout: {}, order: { dev: ['hdmi1', 'hdmi2'] },
-        devices: [{ id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 }, { id: 'hdmi2', name: 'Mac', input: 'hdmi2', port: 2 }] } });
+      if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: { ok: true, layout: behindHome ? {} : { inputBarTransparent: true }, order: { dev: ['TV', 'hdmi1', 'hdmi2'] },
+        devices: [{ id: 'TV', name: 'Live TV', tuner: true }, { id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 }, { id: 'hdmi2', name: 'Mac', input: 'hdmi2', port: 2 }] } });
       return route.fulfill({ json: {} });
     });
     try {
       await page.goto(base + '/assets/inputbar-app/index.html');
       await page.waitForSelector('.tile.focus');
+      if (await page.locator('.tile').count() !== 3 || await page.locator('.tile').first().locator('.nm').textContent() !== 'Live TV') problems.push(name + 'Live TV was not shown');
+      if (await page.locator('.tile').first().locator('.path').count() !== 0) problems.push(name + 'Live TV showed an HDMI path');
+      const visual = await page.evaluate(() => {
+        const unfocused = document.querySelector('.tile:not(.focus)');
+        return { transparent: document.body.classList.contains('transparent'), opacity: unfocused ? getComputedStyle(unfocused).opacity : '' };
+      });
+      if (behindHome && (visual.transparent || visual.opacity !== '1')) problems.push(name + 'default tiles were not opaque (' + JSON.stringify(visual) + ')');
+      if (!behindHome && (!visual.transparent || visual.opacity !== '0.75')) problems.push(name + 'transparent tiles were not enabled (' + JSON.stringify(visual) + ')');
       const focused = await page.textContent('.tile.focus .nm');
       if (focused !== 'Mac') problems.push(name + 'the bar opened on ' + focused + ', not the input last watched');
       await page.keyboard.press('Enter');
@@ -309,10 +412,692 @@ async function visitInputBarBehindHome(browser, base, problems) {
       const launches = await page.evaluate(() => window.launches);
       if (behindHome && launches.indexOf('com.webos.app.hdmi2') === -1) problems.push(name + 'OK on HDMI 2 did not switch to it');
       if (!behindHome && launches.length) problems.push(name + 'OK on the input on screen launched ' + launches.join(', '));
+      if (!behindHome) {
+        await page.goto(base + '/assets/inputbar-app/index.html');
+        await page.waitForSelector('.tile.focus');
+        const mid = await page.evaluate(() => {
+          const tiles = Array.from(document.querySelectorAll('#tiles .tile'));
+          const hits = tiles.map(t => {
+            const r = t.getBoundingClientRect();
+            const el = document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2));
+            return !!(el && t.contains(el));
+          });
+          const mr = tiles[1].getBoundingClientRect();
+          return { allHit: hits.every(Boolean), x: Math.round(mr.left + mr.width / 2), y: Math.round(mr.top + mr.height / 2) };
+        });
+        if (!mid.allHit) problems.push(name + 'pointer hit blocked on input tiles');
+        await page.mouse.move(mid.x, mid.y);
+        await page.waitForFunction(() => document.querySelectorAll('#tiles .tile')[1].classList.contains('focus'));
+        await page.mouse.click(mid.x, mid.y);
+        await page.waitForTimeout(300);
+        const clickLaunches = await page.evaluate(() => window.launches);
+        if (clickLaunches.indexOf('com.webos.app.hdmi1') === -1) problems.push(name + 'clicking hovered HDMI 1 did not launch it');
+
+        await page.evaluate(() => { window.launches = []; });
+        await page.goto(base + '/assets/inputbar-app/index.html');
+        await page.waitForSelector('.tile.focus');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(300);
+        const tvLaunches = await page.evaluate(() => window.launches);
+        if (tvLaunches.indexOf('com.webos.app.livetv') === -1) problems.push(name + 'OK on Live TV did not launch livetv');
+      }
     } finally {
       await page.close();
     }
   }
+  // Six or more inputs stack into two rows and step vertically with Up and Down.
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => problems.push('Input bar (two rows): ' + e.message));
+  await page.addInitScript(() => {
+    window.launches = [];
+    window.PalmServiceBridge = function () {};
+    window.PalmServiceBridge.prototype.call = function (uri, body) {
+      window.launches.push({ uri, body: JSON.parse(body) });
+      if (this.onservicecallback) this.onservicecallback(JSON.stringify({ returnValue: true }));
+    };
+    window.close = function () { window.closed = true; };
+  });
+  await page.route('http://localhost:8080/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+    if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: 'input', port: 1, devices: ['hdmi1'], behindHome: false } });
+    if (url.pathname === '/api/home/catalogue') {
+      return route.fulfill({
+        json: {
+          ok: true,
+          layout: {},
+          order: { dev: ['TV', 'hdmi1', 'hdmi2', 'dms:sonos', 'airplay', 'allinputs'] },
+          devices: [
+            { id: 'TV', name: 'Live TV', tuner: true },
+            { id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 },
+            { id: 'hdmi2', name: 'Mac', input: 'hdmi2', port: 2 },
+            { id: 'dms:sonos', name: 'Sonos', kind: 'dms', appId: 'com.webos.app.mediadiscovery', deviceId: 'SONOS_1', port: 0 },
+            { id: 'airplay', name: 'AirPlay', kind: 'airplay', appId: 'airplay', port: 0 },
+            { id: 'allinputs', name: 'All Inputs', kind: 'allinputs', appId: 'com.webos.app.homeconnect', port: 0 }
+          ]
+        }
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(base + '/assets/inputbar-app/index.html');
+    await page.waitForSelector('.tile.focus');
+    const rowState = await page.evaluate(() => ({
+      tworow: document.body.classList.contains('tworow'),
+      breaks: document.querySelectorAll('#tiles br').length,
+      dmsSub: document.querySelectorAll('.tile')[3].querySelector('.path').textContent
+    }));
+    if (!rowState.tworow || rowState.breaks !== 1) problems.push('Input bar: 6 inputs did not switch to two-row layout (' + JSON.stringify(rowState) + ')');
+    if (rowState.dmsSub !== 'Media server') problems.push('Input bar: media server subtitle was ' + rowState.dmsSub);
+    // Focus starts on HDMI 1 (index 1); Down jumps to AirPlay (index 4), Right moves to All Inputs (index 5).
+    await page.keyboard.press('ArrowDown');
+    const afterDown = await page.textContent('.tile.focus .nm');
+    if (afterDown !== 'AirPlay') problems.push('Input bar: ArrowDown moved to ' + afterDown + ' instead of AirPlay');
+    await page.keyboard.press('ArrowUp');
+    const afterUp = await page.textContent('.tile.focus .nm');
+    if (afterUp !== 'HDMI 1') problems.push('Input bar: ArrowUp moved to ' + afterUp + ' instead of HDMI 1');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(100);
+    const launches = await page.evaluate(() => window.launches);
+    if (!launches.some(l => l.uri === 'luna://airplay.service/showAirplayPage')) problems.push('Input bar: OK on AirPlay did not call showAirplayPage');
+  } finally {
+    await page.close();
+  }
+}
+
+async function visitHomeBarPrewarm(browser, base, problems) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => problems.push('Glasshouse Bar: ' + e.message));
+  let port = 1, iconHits = 0, catHits = 0;
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  await page.addInitScript(() => {
+    window.PalmSystem = { launchParams: '{"preload":"full"}' };
+    window.PalmServiceBridge = function () {};
+    window.PalmServiceBridge.prototype.call = function (uri, body) {
+      if (this.onservicecallback) this.onservicecallback(JSON.stringify({ returnValue: true }));
+    };
+    window.close = function () { window.closed = true; };
+  });
+  await page.route('http://localhost:8080/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+    if (url.pathname === '/api/home/icon') {
+      iconHits++;
+      return route.fulfill({ status: 200, contentType: 'image/png', body: png });
+    }
+    if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: 'input', port, behindHome: false } });
+    if (url.pathname === '/api/home/catalogue') {
+      catHits++;
+      return route.fulfill({
+        json: {
+          ok: true,
+          layout: {},
+          order: { app: ['app1'], dev: ['hdmi1', 'hdmi2'] },
+          apps: [{ id: 'app1', title: 'Test App', icon: '/api/home/icon?id=app1' }],
+          devices: [
+            { id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 },
+            { id: 'hdmi2', name: 'HDMI 2', input: 'hdmi2', port: 2 }
+          ]
+        }
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForSelector('#row .ico');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length === 3);
+    const pre = await page.evaluate(() => {
+      window.__icoNode = document.querySelector('#row .ico');
+      return { on: document.body.classList.contains('on'), tiles: document.querySelectorAll('#row .tile').length };
+    });
+    if (pre.on) problems.push('Glasshouse Bar: showed window during preload');
+    if (pre.tiles !== 3 || iconHits < 1 || catHits < 1) problems.push('Glasshouse Bar: did not prewarm row and icons while hidden');
+    port = 2;
+    const beforeCat = catHits;
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch')));
+    await page.waitForSelector('body.on');
+    await page.waitForFunction(n => window.performance.getEntriesByType('resource').filter(r => r.name.indexOf('/api/home/catalogue') !== -1).length > n, beforeCat);
+    const post = await page.evaluate(() => ({
+      sameNode: document.querySelector('#row .ico') === window.__icoNode,
+      nowNames: Array.from(document.querySelectorAll('#row .tile.now .nm')).map(el => el.textContent),
+      closed: !!window.closed
+    }));
+    if (!post.sameNode) problems.push('Glasshouse Bar: redrew icon DOM node when opened with changed active input');
+    if (post.nowNames.length !== 1 || post.nowNames[0] !== 'HDMI 2') problems.push('Glasshouse Bar: active input dot was ' + JSON.stringify(post.nowNames));
+    if (post.closed) problems.push('Glasshouse Bar: closed on first open');
+
+    // A preload relaunch while open is ignored; distinct keyfilter press ids
+    // toggle immediately (even within 200 ms) while duplicates of the same press do not.
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch', { detail: { preload: 'full' } })));
+    const afterPreload = await page.evaluate(() => ({ cls: document.body.className, closed: !!window.__closed }));
+    if (afterPreload.cls !== 'on' || afterPreload.closed) problems.push('Glasshouse Bar: preload relaunch toggled bar: ' + JSON.stringify(afterPreload));
+
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch', { detail: { glasshouse: 'bar', press: 10 } })));
+    const afterClose = await page.evaluate(() => document.body.className);
+    if (afterClose !== '') problems.push('Glasshouse Bar: rapid press 10 did not start close: ' + JSON.stringify(afterClose));
+
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch', { detail: { glasshouse: 'bar', press: 10 } })));
+    const afterDup = await page.evaluate(() => document.body.className);
+    if (afterDup !== '') problems.push('Glasshouse Bar: duplicate press 10 cancelled close: ' + JSON.stringify(afterDup));
+
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch', { detail: { glasshouse: 'bar', press: 11 } })));
+    await page.waitForTimeout(200);
+    const afterReopen = await page.evaluate(() => ({ cls: document.body.className, closed: !!window.__closed }));
+    if (afterReopen.cls !== 'on' || afterReopen.closed) problems.push('Glasshouse Bar: rapid press 11 did not cancel fade-out: ' + JSON.stringify(afterReopen));
+  } finally {
+    await page.close();
+  }
+}
+
+// AirPlay is an app and an input under one id: hidden as an app, it stays out
+// of the Bar, and where only the input has it, it is drawn as an input with its
+// icon (#1500, #1502). Screen Share opens with its launch parameters.
+// A row longer than the screen moves a tile a notch of the wheel, and steps
+// along while the pointer rests at its far end, as Glasshouse Home's does
+// (#1500, #1531).
+async function visitHomeBarScroll(browser, base, problems) {
+  const fail = what => problems.push('Glasshouse Bar scrolling: ' + what);
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => fail(e.message));
+  await page.addInitScript(() => {
+    window.PalmSystem = { launchParams: '{}' };
+    window.PalmServiceBridge = function () {};
+    window.PalmServiceBridge.prototype.call = function () {
+      if (this.onservicecallback) this.onservicecallback(JSON.stringify({ returnValue: true }));
+    };
+    window.close = function () {};
+  });
+  const apps = Array.from({ length: 16 }, (_, i) => ({ id: 'app' + i, title: 'App ' + i }));
+  let devices = [];
+  let layout = {};
+  await page.route('http://localhost:8080/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+    if (url.pathname === '/api/home/now') return route.fulfill({ json: {} });
+    if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: { ok: true, layout, order: { app: apps.map(a => a.id), dev: devices.map(d => d.id) }, apps, devices } });
+    return route.fulfill({ json: {} });
+  });
+  const shift = () => page.evaluate(() => {
+    const m = /translateX\((-?[\d.]+)px\)/.exec(document.getElementById('row').style.transform || '');
+    return m ? -parseFloat(m[1]) : 0;
+  });
+  try {
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length === 16 && document.body.className.indexOf('on') !== -1);
+    await page.mouse.move(960, 900);
+    const moved = what => page.waitForFunction(w => (document.getElementById('row').style.transform || '') !== w,
+      what, { timeout: 2000 }).then(() => true, () => false);
+    let before = await page.evaluate(() => document.getElementById('row').style.transform || '');
+    await page.mouse.wheel(0, 120);
+    await moved(before);
+    const afterWheel = await shift();
+    if (!(afterWheel > 0)) fail('a notch of the wheel did not move the row (shift ' + afterWheel + ')');
+    before = await page.evaluate(() => document.getElementById('row').style.transform || '');
+    await page.mouse.wheel(0, -120);
+    await moved(before);
+    if (await shift() !== 0) fail('a notch back did not return the row (shift ' + await shift() + ')');
+    const bar = await page.evaluate(() => { const r = document.getElementById('bar').getBoundingClientRect(); return { y: r.top + r.height / 2 }; });
+    await page.mouse.move(1900, bar.y);
+    await page.waitForTimeout(700);
+    const atEdge = await shift();
+    if (!(atEdge > afterWheel)) fail('resting at the far end did not step the row along (shift ' + atEdge + ')');
+    await page.mouse.move(960, bar.y);
+    const stopped = await shift();
+    await page.waitForTimeout(500);
+    if (await shift() !== stopped) fail('the row kept moving after the pointer left the end');
+    // Smooth scrolling switched off on the Home tab: the row jumps rather than glides.
+    if (await page.evaluate(() => document.getElementById('row').style.transition) === 'none') fail('the row does not glide with Smooth scrolling on');
+    layout = { smoothScroll: false };
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length === 16 && document.body.className.indexOf('on') !== -1);
+    if (await page.evaluate(() => document.getElementById('row').style.transition) !== 'none') fail('the row still glides with Smooth scrolling off');
+    // Focus wraps from the first tile to the last and from the last back to the first.
+    await page.keyboard.press('ArrowLeft');
+    const wrappedEnd = await page.evaluate(() => {
+      const el = document.querySelector('#row .tile.focus');
+      return el ? el.getAttribute('data-i') : null;
+    });
+    if (wrappedEnd !== '15' || !(await shift() > 0)) fail('Left from start did not wrap to end (focus ' + wrappedEnd + ', shift ' + await shift() + ')');
+    await page.keyboard.press('ArrowRight');
+    const wrappedStart = await page.evaluate(() => {
+      const el = document.querySelector('#row .tile.focus');
+      return el ? el.getAttribute('data-i') : null;
+    });
+    if (wrappedStart !== '0' || await shift() !== 0) fail('Right from end did not wrap to start (focus ' + wrappedStart + ', shift ' + await shift() + ')');
+    // With app labels hidden, input tiles match the reduced app tile height.
+    devices = [{ id: 'hdmi1', name: 'HDMI 1', port: 1 }];
+    layout = { smoothScroll: false, showAppLabels: false };
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length === 17 && document.getElementById('bar').className === 'no-app-labels');
+    const heights = await page.evaluate(() => ({
+      app: document.querySelector('#row .tile:not(.input)').offsetHeight,
+      input: document.querySelector('#row .tile.input').offsetHeight
+    }));
+    if (heights.app !== 156 || heights.input !== 156) fail('hidden-label heights differed: ' + JSON.stringify(heights));
+  } finally {
+    await page.close();
+  }
+}
+
+// The Bar's icons are images decoded in the frame that draws them, and it
+// keeps them beside its cached row, so opened with nothing loaded (the icon
+// server not answering) it still draws every one at once.
+async function visitHomeBarIconsReady(browser, base, problems) {
+  const fail = what => problems.push('Glasshouse Bar icons: ' + what);
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  let iconsUp = true;
+  await context.addInitScript(() => {
+    window.PalmSystem = { launchParams: '{}' };
+    window.PalmServiceBridge = function () {};
+    window.PalmServiceBridge.prototype.call = function () {
+      if (this.onservicecallback) this.onservicecallback(JSON.stringify({ returnValue: true }));
+    };
+    window.close = function () {};
+  });
+  await context.route('http://localhost:8080/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+    if (url.pathname === '/api/home/icon') {
+      return iconsUp ? route.fulfill({ status: 200, contentType: 'image/png', body: png, headers: { 'Access-Control-Allow-Origin': '*' } })
+        : route.fulfill({ status: 503, body: '' });
+    }
+    if (url.pathname === '/api/home/now') return route.fulfill({ json: {} });
+    if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: { ok: true, layout: {}, order: { app: ['a1', 'a2'], dev: [] },
+      apps: [{ id: 'a1', title: 'One', icon: '/api/home/icon?id=a1' }, { id: 'a2', title: 'Two', icon: '/api/home/icon?id=a2' }], devices: [] } });
+    return route.fulfill({ json: {} });
+  });
+  const page = await context.newPage();
+  page.on('pageerror', e => fail(e.message));
+  try {
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .ico').length === 2);
+    const kind = await page.evaluate(() => { const i = document.querySelector('#row .ico'); return i ? i.tagName + ' ' + i.getAttribute('decoding') : 'none'; });
+    if (kind !== 'IMG sync') fail('the icons are ' + kind + ', not images decoded in the frame that draws them');
+    const kept = await page.waitForFunction(() => {
+      try { return Object.keys(JSON.parse(localStorage.getItem('glasshouse.homebar.icons') || '{}')).length === 2; } catch (e) { return false; }
+    }, null, { timeout: 5000 }).then(() => true, () => false);
+    if (!kept) fail('the icons were not kept beside the row');
+    // Opened again with the icon server down: every icon from what was kept.
+    iconsUp = false;
+    await page.reload();
+    await page.waitForFunction(() => document.querySelectorAll('#row img.ico').length === 2);
+    const drawn = await page.waitForFunction(() => Array.from(document.querySelectorAll('#row img.ico')).every(i => i.complete && i.naturalWidth > 0),
+      null, { timeout: 3000 }).then(() => true, () => false);
+    if (!drawn) fail('opened with the icon server down, the kept icons were not drawn');
+    const fromKept = await page.evaluate(() => Array.from(document.querySelectorAll('#row img.ico')).every(i => i.src.indexOf('data:image/') === 0));
+    if (!fromKept) fail('the icons did not come from what was kept');
+  } finally {
+    await context.close();
+  }
+}
+
+async function visitHomeBarTiles(browser, base, problems) {
+  const fail = what => problems.push('Glasshouse Bar tiles: ' + what);
+  const devices = [
+    { id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 },
+    { id: 'airplay', name: 'AirPlay', input: 'airplay', kind: 'airplay', appId: 'airplay' },
+    { id: 'screenshare', name: 'Screen Share', input: 'screenshare', kind: 'screenshare', appId: 'com.webos.app.homeconnect', params: { actionType: 'mobileGuide' } }
+  ];
+  const load = async (catalogue) => {
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+    page.on('pageerror', e => fail(e.message));
+    await page.addInitScript(() => {
+      window.PalmSystem = { launchParams: '{}' };
+      window.__calls = [];
+      window.PalmServiceBridge = function () {};
+      window.PalmServiceBridge.prototype.call = function (uri, body) {
+        window.__calls.push({ uri, body: JSON.parse(body) });
+        if (this.onservicecallback) this.onservicecallback(JSON.stringify({ returnValue: true }));
+      };
+      window.close = function () {};
+    });
+    await page.route('http://localhost:8080/**', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+      if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: 'input', port: 1 } });
+      if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: catalogue });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length > 0 && document.querySelector('#row .tile.input svg'));
+    return page;
+  };
+  const tiles = page => page.evaluate(() => Array.from(document.querySelectorAll('#row .tile')).map(el => ({
+    name: el.querySelector('.nm').textContent, input: el.classList.contains('input'), svg: !!el.querySelector('svg') })));
+
+  let page = await load({ ok: true, layout: { hidden: { app: ['airplay'] } },
+    order: { app: ['app1', 'airplay'], dev: devices.map(d => d.id) },
+    apps: [{ id: 'app1', title: 'Test App' }, { id: 'airplay', title: 'AirPlay', icon: '/api/home/icon?id=airplay' }], devices });
+  try {
+    const t = await tiles(page);
+    if (t.some(x => x.name === 'AirPlay')) fail('AirPlay hidden as an app still shows: ' + JSON.stringify(t));
+    const i = t.findIndex(x => x.name === 'Screen Share');
+    if (i === -1) return fail('no Screen Share tile: ' + JSON.stringify(t));
+    await page.evaluate(n => {
+      const el = document.querySelectorAll('#row .tile')[n];
+      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      el.click();
+    }, i);
+    await page.waitForFunction(() => window.__calls.some(c => /launch$/.test(c.uri)));
+    const launch = await page.evaluate(() => window.__calls.filter(c => /launch$/.test(c.uri)).pop().body);
+    if (launch.id !== 'com.webos.app.homeconnect' || !launch.params || launch.params.actionType !== 'mobileGuide') fail('Screen Share launched ' + JSON.stringify(launch));
+  } finally {
+    await page.close();
+  }
+
+  page = await load({ ok: true, layout: {}, order: { app: ['app1'], dev: devices.map(d => d.id) },
+    apps: [{ id: 'app1', title: 'Test App' }], devices });
+  try {
+    const air = (await tiles(page)).filter(x => x.name === 'AirPlay');
+    if (air.length !== 1 || !air[0].input || !air[0].svg) fail('AirPlay as an input only: ' + JSON.stringify(air));
+    const clk = await page.evaluate(() => {
+      var cs = getComputedStyle(document.getElementById('clock'));
+      return { fontFamily: cs.fontFamily, fontWeight: cs.fontWeight, fontSize: cs.fontSize };
+    });
+    if (clk.fontFamily.indexOf('Manrope') === -1 || clk.fontWeight !== '400' || clk.fontSize !== '40px') {
+      fail('unexpected clock style: ' + JSON.stringify(clk));
+    }
+  } finally {
+    await page.close();
+  }
+}
+
+async function visitHomeBarHaTile(browser, base, problems) {
+  const fail = what => problems.push('Glasshouse Bar HA tile: ' + what);
+  const setup = async (haBar) => {
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+    page.on('pageerror', e => fail(e.message));
+    await page.addInitScript(() => {
+      window.PalmSystem = { launchParams: '{}' };
+      window.__calls = [];
+      window.PalmServiceBridge = function () {};
+      window.PalmServiceBridge.prototype.call = function (uri, body) {
+        window.__calls.push({ uri, body: JSON.parse(body) });
+        if (this.onservicecallback) this.onservicecallback(JSON.stringify({ returnValue: true }));
+      };
+      window.close = function () {};
+    });
+    await page.route('http://localhost:8080/**', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+      if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: 'input', port: 1 } });
+      if (url.pathname === '/api/home/catalogue') {
+        return route.fulfill({ json: { ok: true, haBar, layout: { hidden: { app: [] } },
+          order: { app: ['app1'], dev: ['hdmi1'] }, apps: [{ id: 'app1', title: 'Test App' }],
+          devices: [{ id: 'hdmi1', name: 'HDMI 1', input: 'hdmi1', port: 1 }] } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(base + '/assets/homebar-app/index.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length > 0);
+    return page;
+  };
+
+  let page = await setup(false);
+  try {
+    if (await page.locator('#row .tile.habar').count()) fail('HA tile shown while disabled');
+  } finally { await page.close(); }
+
+  page = await setup(true);
+  try {
+    const count = await page.locator('#row .tile.habar').count();
+    if (count !== 1) return fail('expected 1 HA tile, got ' + count);
+    const afterGap = await page.evaluate(() => {
+      const ha = document.querySelector('#row .tile.habar');
+      return !!(ha && ha.previousElementSibling && ha.previousElementSibling.classList.contains('gap'));
+    });
+    if (!afterGap) fail('expected separator gap before HA tile');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__calls.some(c => /launch$/.test(c.uri)));
+    const launch = await page.evaluate(() => window.__calls.filter(c => /launch$/.test(c.uri)).pop().body);
+    if (launch.id !== 'com.tvweb.habar' || !launch.params || launch.params.glasshouse !== 'habar') {
+      fail('unexpected launch payload: ' + JSON.stringify(launch));
+    }
+  } finally { await page.close(); }
+}
+
+/*
+ * Glasshouse Bar on a remote key beside Glasshouse Home (#1499): no LG's Home
+ * tile, which would open Glasshouse Home there, and a press over Glasshouse
+ * Home closes the page unseen; over anything else it opens.
+ */
+async function visitHomeBarBesideHome(browser, base, problems) {
+  const fail = what => problems.push('Glasshouse Bar beside Home: ' + what);
+  const catalogue = { ok: true, enabled: true, supported: { ok: true }, layout: {},
+    order: { app: ['lg-home', 'app1'], dev: [] }, apps: [{ id: 'app1', title: 'Test App' }], devices: [] };
+  const load = async (front, kept) => {
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+    page.on('pageerror', e => fail(e.message));
+    await page.addInitScript(([front, kept]) => {
+      window.PalmSystem = { launchParams: '{}' };
+      window.__closed = false;
+      if (kept !== null) window.localStorage.setItem('glasshouse.homebar.home', kept);
+      window.PalmServiceBridge = function () {};
+      window.PalmServiceBridge.prototype.call = function () {
+        const me = this;
+        setTimeout(() => { if (me.onservicecallback) me.onservicecallback(JSON.stringify({ returnValue: true })); }, 5);
+      };
+      window.close = function () { window.__closed = true; };
+    }, [front, kept]);
+    await page.route('http://localhost:8080/**', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/assets/devicons.js') return route.continue({ url: base + '/assets/devicons.js' });
+      if (url.pathname === '/api/home/now') return route.fulfill({ json: { kind: null, homeInFront: front === 'home' } });
+      if (url.pathname === '/api/home/catalogue') return route.fulfill({ json: catalogue });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(base + '/assets/homebar-app/index.html');
+    return page;
+  };
+
+  let page = await load('youtube', null);
+  try {
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length > 0);
+    const names = await page.evaluate(() => Array.from(document.querySelectorAll('#row .tile .nm')).map(el => el.textContent));
+    if (names.indexOf('LG Home') !== -1 || names.indexOf('Test App') === -1) fail('the tiles beside Glasshouse Home: ' + JSON.stringify(names));
+    const kept = await page.evaluate(() => window.localStorage.getItem('glasshouse.homebar.home'));
+    if (kept !== '1') fail('Glasshouse Home\'s app not kept for the next press: ' + JSON.stringify(kept));
+  } finally {
+    await page.close();
+  }
+
+  page = await load('home', '1');
+  try {
+    await page.waitForFunction(() => window.__closed, null, { timeout: 3000 }).catch(() => {});
+    const seen = await page.evaluate(() => ({ closed: window.__closed, on: document.body.className === 'on' }));
+    if (!seen.closed || seen.on) fail('a press over Glasshouse Home: ' + JSON.stringify(seen));
+  } finally {
+    await page.close();
+  }
+
+  page = await load('netflix', '1');
+  try {
+    await page.waitForFunction(() => document.body.className === 'on', null, { timeout: 3000 }).catch(() => {});
+    const seen = await page.evaluate(() => ({ closed: window.__closed, on: document.body.className === 'on' }));
+    if (seen.closed || !seen.on) fail('a press over another app: ' + JSON.stringify(seen));
+  } finally {
+    await page.close();
+  }
+}
+
+async function visitHaBar(browser, base, problems) {
+  const fail = what => problems.push('Home Assistant bar: ' + what);
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => fail(e.message));
+  await page.addInitScript(() => {
+    window.__closed = false;
+    window.close = function () { window.__closed = true; };
+  });
+  let pct = 50;
+  let showHints = true;
+  const acts = [];
+  await page.route('**/api/ha/bar/**', route => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (pathname.endsWith('/state')) {
+      return route.fulfill({
+        json: {
+          ok: true,
+          configured: true,
+          hour12: false,
+          showHints: showHints,
+          tiles: [
+            { id: 'light.desk', domain: 'light', label: 'Desk Lamp', state: 'on', active: true, adjustable: true, pct: pct, valueText: pct + '%', subText: '' },
+            { id: 'climate.living', domain: 'climate', label: 'Thermostat', state: 'heat', active: true, adjustable: true, pct: null, valueText: '22°C · heat', subText: 'Now 20.1°C' },
+            { id: 'scene.movie', domain: 'scene', label: 'Movie Time', state: 'scening', active: false, adjustable: false, pct: null, valueText: 'Activate', subText: '' }
+          ]
+        }
+      });
+    }
+    if (pathname.endsWith('/act')) {
+      const body = JSON.parse(req.postData() || '{}');
+      acts.push(body);
+      if (body.id === 'light.desk' && body.action === 'step') {
+        pct = Math.max(0, Math.min(100, pct + (body.value > 0 ? 10 : -10)));
+        return route.fulfill({ json: { ok: true, tile: { id: 'light.desk', domain: 'light', label: 'Desk Lamp', state: 'on', active: true, adjustable: true, pct: pct, valueText: pct + '%', subText: '' } } });
+      }
+      if (body.id === 'scene.movie') {
+        return route.fulfill({ json: { ok: true, tile: { id: 'scene.movie', domain: 'scene', label: 'Movie Time', state: 'scening', active: false, adjustable: false, pct: null, valueText: 'Activate', subText: '' } } });
+      }
+      return route.fulfill({ json: { ok: true, tile: { id: body.id, domain: 'climate', label: 'Thermostat', state: 'heat', active: true, adjustable: true, pct: null, valueText: '21.5°C · heat', subText: 'Now 20.1°C' } } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(base + '/assets/habar.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length === 3 && document.body.className === 'on');
+    const hintOn = await page.textContent('#hint');
+    if (hintOn.indexOf('OK toggle') === -1) fail('expected hint text when showHints=true, got ' + hintOn);
+    const focusStyle = await page.evaluate(() => {
+      const el = document.querySelector('.tile.focus.active.dom-light');
+      const cs = el ? getComputedStyle(el) : null;
+      return cs ? { bg: cs.backgroundColor, color: cs.color } : null;
+    });
+    if (!focusStyle || focusStyle.bg !== 'rgb(255, 255, 255)' || focusStyle.color !== 'rgb(17, 17, 17)') {
+      fail('focused active light tile contrast mismatch: ' + JSON.stringify(focusStyle));
+    }
+    await page.keyboard.press('ArrowUp');
+    await page.waitForFunction(() => document.querySelector('.tile.focus .val').textContent === '60%');
+    await page.keyboard.press('ArrowRight');
+    const climSub = await page.textContent('.tile.focus .sub');
+    if (climSub !== 'Now 20.1°C') fail('climate subText mismatch: ' + climSub);
+    await page.click('.tile.focus .step-btn[data-step="-1"]');
+    await page.waitForFunction(() => document.querySelector('.tile.focus .val').textContent.indexOf('21.5') === 0);
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.tile.focus .val').textContent === 'Activated');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__closed === true);
+    if (acts.length !== 3) fail('expected 3 act calls, got ' + acts.length);
+
+    showHints = false;
+    await page.evaluate(() => { window.__closed = false; });
+    await page.goto(base + '/assets/habar.html');
+    await page.waitForFunction(() => document.querySelectorAll('#row .tile').length === 3 && document.body.className === 'on');
+    const hintOff = await page.textContent('#hint');
+    const clockOff = await page.textContent('#clock');
+    if (hintOff !== '') fail('expected empty #hint when showHints=false, got ' + JSON.stringify(hintOff));
+    if (!clockOff) fail('expected #clock to remain visible when showHints=false');
+  } finally {
+    await page.close();
+  }
+}
+
+async function visitHomeHaRow(browser, base, problems) {
+  const fail = what => problems.push('Home HA row: ' + what);
+  const runCase = async (haRow, haBarAvailable, showHints = true) => {
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+    page.on('pageerror', e => fail(e.message));
+    const layout = { rows: ['app', 'ha'], order: { app: [], ha: [] }, hidden: { app: [], ha: [] },
+      hiddenRows: [], channels: [], hintSeen: true, searchHintSeen: true, haRow };
+    let pct = 40, swOn = false;
+    const acts = [];
+    await page.route('**/api/home/**', route => {
+      const p = new URL(route.request().url()).pathname;
+      if (p === '/api/home/catalogue') {
+        return route.fulfill({ json: { ok: true, layout, layoutVersion: 1, haBarAvailable, haBarCount: 3,
+          apps: [{ id: 'netflix', title: 'Netflix' }], devices: [], channels: [],
+          sources: { channels: 0 }, order: { app: ['netflix'], ha: [] } } });
+      }
+      return route.fulfill({ json: { ok: true, layout, layoutVersion: 1 } });
+    });
+    await page.route('**/api/ha/bar/**', route => {
+      const p = new URL(route.request().url()).pathname;
+      if (p.endsWith('/state')) {
+        return route.fulfill({ json: { ok: true, configured: true, showHints, tiles: [
+          { id: 'switch.kettle', domain: 'switch', label: 'Kettle', state: swOn ? 'on' : 'off', active: swOn, adjustable: false, pct: null, valueText: swOn ? 'On' : 'Off', subText: '' },
+          { id: 'light.desk', domain: 'light', label: 'Desk', state: 'on', active: true, adjustable: true, pct, valueText: pct + '%', subText: '' },
+          { id: 'scene.movie', domain: 'scene', label: 'Movie Time', state: 'scening', active: false, adjustable: false, pct: null, valueText: 'Activate', subText: '' }
+        ] } });
+      }
+      if (p.endsWith('/act')) {
+        const body = JSON.parse(route.request().postData() || '{}');
+        acts.push(body);
+        if (body.id === 'switch.kettle') {
+          swOn = !swOn;
+          return route.fulfill({ json: { ok: true, tile: { id: 'switch.kettle', domain: 'switch', label: 'Kettle', state: swOn ? 'on' : 'off', active: swOn, adjustable: false, pct: null, valueText: swOn ? 'On' : 'Off', subText: '' } } });
+        }
+        if (body.id === 'light.desk' && body.action === 'step') {
+          pct = Math.max(0, Math.min(100, pct + (body.value > 0 ? 10 : -10)));
+          return route.fulfill({ json: { ok: true, tile: { id: 'light.desk', domain: 'light', label: 'Desk', state: 'on', active: true, adjustable: true, pct, valueText: pct + '%', subText: '' } } });
+        }
+        return route.fulfill({ json: { ok: true, tile: { id: 'scene.movie', domain: 'scene', label: 'Movie Time', state: 'scening', active: false, adjustable: false, pct: null, valueText: 'Activate', subText: '' } } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(base + '/assets/home.html');
+    await page.waitForFunction(() => document.querySelectorAll('.row[data-key="app"] .tile').length === 1);
+    return { page, acts };
+  };
+
+  let ctx = await runCase(false, true);
+  try {
+    const visibleOff = await ctx.page.evaluate(() => getComputedStyle(document.querySelector('.row[data-key="ha"]')).display);
+    if (visibleOff !== 'none') fail('HA row should stay hidden when haRow=false (display=' + visibleOff + ')');
+  } finally { await ctx.page.close(); }
+
+  ctx = await runCase(true, true);
+  try {
+    const { page, acts } = ctx;
+    await page.waitForFunction(() => document.querySelectorAll('.row[data-key="ha"] .tile.ha').length === 3);
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(() => document.querySelector('.row.active') && document.querySelector('.row.active').getAttribute('data-key') === 'ha');
+    // Centered Apps can enter the HA row above a tile other than its first.
+    for (let i = 0; i < 2 && await page.locator('.tile.ha.focus .ha-nm').textContent() !== 'Kettle'; i++) {
+      await page.keyboard.press('ArrowLeft');
+    }
+    await page.waitForFunction(() => document.querySelector('.tile.ha.focus .ha-nm')?.textContent === 'Kettle');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.tile.ha.focus .ha-val').textContent === 'On');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('PageUp');
+    await page.waitForFunction(() => document.querySelector('.tile.ha.focus .ha-val').textContent === '50%');
+    await page.click('.tile.ha.focus .ha-step[data-step="1"]');
+    await page.waitForFunction(() => document.querySelector('.tile.ha.focus .ha-val').textContent === '60%');
+    await page.keyboard.press('PageDown');
+    await page.waitForFunction(() => document.querySelector('.tile.ha.focus .ha-val').textContent === '50%');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.tile.ha.focus .ha-val').textContent === 'Activated');
+    await page.keyboard.press('ArrowUp');
+    await page.waitForFunction(() => document.querySelector('.row.active') && document.querySelector('.row.active').getAttribute('data-key') === 'app');
+    if (acts.length !== 5) fail('expected 5 HA row actions, got ' + JSON.stringify(acts));
+  } finally { await ctx.page.close(); }
+
+  ctx = await runCase(true, true, false);
+  try {
+    await ctx.page.waitForFunction(() => document.querySelectorAll('.row[data-key="ha"] .tile.ha').length === 3);
+    const haHead = await ctx.page.textContent('.row[data-key="ha"] h2');
+    if (haHead.indexOf('Ch +/-') !== -1) fail('expected no Ch +/- hint when showHints=false, got ' + haHead);
+  } finally { await ctx.page.close(); }
 }
 
 async function visitHomeWeather(browser, base, problems) {
@@ -377,8 +1162,208 @@ async function visitHomeWeather(browser, base, problems) {
   await page.close();
 }
 
+// The order beside the clock: the lines before the weather once chosen, and
+// the Alternative View's own order kept whatever is chosen.
+async function visitHomeTopOrder(browser, base, problems) {
+  const page = await browser.newPage();
+  page.on('pageerror', e => problems.push('Home top order: ' + e.message));
+  const fail = what => problems.push('Home top order: ' + what);
+  const layout = { rows: ['app'], order: { app: [] }, hidden: { app: [] }, channels: [], hintSeen: true, searchHintSeen: true,
+    topOrder: ['info', 'weather', 'board'] };
+  const weather = { condition: 'sunny', temp: 6, city: 'Conflans' };
+  const info = [{ icon: 'trash-can', label: 'Bin', value: 'Tuesday' }];
+  await page.route('**/api/home/**', route => {
+    const url = new URL(route.request().url());
+    const reply = body => route.fulfill({ json: body });
+    if (url.pathname.endsWith('/catalogue')) return reply({ ok: true, layout, layoutVersion: 1,
+      apps: [{ id: 'app', title: 'App' }], devices: [], channels: [], sources: { channels: 0 }, order: { app: ['app', 'lg-home'] } });
+    if (url.pathname.endsWith('/weather')) return reply(Object.assign({ ok: true }, weather));
+    if (url.pathname.endsWith('/guide')) return reply({ ok: true, guide: {} });
+    return reply({ ok: true, build: 'order', layoutVersion: 1, weather, info });
+  });
+  const lefts = () => page.evaluate(() => ({
+    weather: document.getElementById('weather').getBoundingClientRect().left,
+    info: document.getElementById('info').getBoundingClientRect().left }));
+  try {
+    await page.clock.install();
+    await page.goto(base + '/assets/home.html');
+    await page.waitForSelector('.tile');
+    await page.clock.fastForward(5000);
+    await page.waitForFunction(() => document.getElementById('info').className !== 'none' && document.getElementById('weather').className !== 'none');
+    const chosen = await lefts();
+    if (!(chosen.info < chosen.weather)) fail('the lines were not before the weather as chosen: ' + JSON.stringify(chosen));
+    layout.view = 'alternative';
+    await page.reload();
+    await page.waitForSelector('.tile');
+    await page.clock.fastForward(5000);
+    await page.waitForFunction(() => document.getElementById('weather').className !== 'none');
+    const alt = await page.evaluate(() => ({ inline: document.getElementById('weather').style.order,
+      shown: getComputedStyle(document.getElementById('weather')).order }));
+    if (alt.inline !== '' || alt.shown !== '4') fail('the Alternative View did not keep its own order: ' + JSON.stringify(alt));
+  } catch (e) {
+    fail(e.message);
+  }
+  await page.close();
+}
+
+// The Home tab's Order beside the clock: the saved order listed, a move saved
+// as the whole order, and the row left out in the Alternative View.
+async function visitHomeTopOrderSetting(browser, base, problems) {
+  const page = await browser.newPage();
+  page.on('pageerror', e => problems.push('Home top order setting: ' + e.message));
+  const fail = what => problems.push('Home top order setting: ' + what);
+  const layout = { rows: ['app'], order: { app: [] }, sort: { app: 'custom' }, hidden: { app: [] }, channels: [],
+    hintSeen: true, searchHintSeen: true, topOrder: ['weather', 'info', 'board'], view: 'standard' };
+  let haLines = { api: true, mqtt: false };
+  const saves = [];
+  await page.route('**/api/home**', async route => {
+    const url = new URL(route.request().url());
+    let body;
+    if (url.pathname === '/api/home') body = { ok: true, supported: { ok: true }, installed: true, enabled: true, active: true, writable: true, layout, haLines, history: true };
+    else if (url.pathname.endsWith('/catalogue')) body = { ok: true, apps: [], channels: [], devices: [], layout, order: { app: ['lg-home'] } };
+    else if (url.pathname.endsWith('/layout')) {
+      const patch = route.request().postDataJSON();
+      saves.push(patch);
+      if (patch.topOrder) layout.topOrder = patch.topOrder;
+      body = { ok: true, layout: JSON.parse(JSON.stringify(layout)) };
+    } else body = { ok: true };
+    await route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+  });
+  const names = () => page.locator('#home-top-order .ss-li-name').allTextContents();
+  try {
+    await page.goto(base + '/?tab=home');
+    await page.locator('#home-subnav button[data-home-view="behavior"]').click();
+    await page.waitForFunction(() => { const r = document.getElementById('home-top-order-row'); return r && r.offsetParent && r.querySelector('.ss-li-name'); });
+    const before = await names();
+    if (before[0] !== 'Weather' || before.length !== 3) fail('listed as ' + JSON.stringify(before));
+    const saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout');
+    await page.locator('#home-top-order .ss-li-item').nth(1).getByRole('button', { name: 'Move up' }).click();
+    await saved;
+    if (JSON.stringify(saves[saves.length - 1]) !== JSON.stringify({ topOrder: ['info', 'weather', 'board'] })) fail('a move saved ' + JSON.stringify(saves));
+    await page.waitForFunction(() => document.querySelector('#home-top-order .ss-li-name').textContent !== 'Weather');
+    layout.view = 'alternative';
+    await page.reload();
+    await page.locator('#home-subnav button[data-home-view="behavior"]').click();
+    await page.waitForFunction(() => { const s = document.getElementById('home-weather-sel'); return s && s.offsetParent; });
+    if (await page.locator('#home-top-order-row').isVisible()) fail('offered in the Alternative View');
+    layout.view = 'standard';
+    haLines = { api: false, mqtt: false };
+    await page.reload();
+    await page.locator('#home-subnav button[data-home-view="behavior"]').click();
+    await page.waitForFunction(() => { const s = document.getElementById('home-weather-sel'); return s && s.offsetParent; });
+    if (await page.locator('#home-top-order-row').isVisible()) fail('offered without Home Assistant');
+  } catch (e) {
+    fail(e.message);
+  }
+  await page.close();
+}
+
 // The Home tab's Weather setting: the source, and a place found by name for
 // Open-Meteo. The search is answered here, so the check never reaches Open-Meteo.
+// The remote's battery after the date: a percentage, or a step remote's word,
+// orange once low, and gone when the heartbeat brings none.
+async function visitHomeRemoteBattery(browser, base, problems) {
+  const page = await browser.newPage();
+  page.on('pageerror', e => problems.push('Home remote battery: ' + e.message));
+  const fail = what => problems.push('Home remote battery: ' + what);
+  const layout = { rows: ['app'], order: { app: [] }, hidden: { app: [] }, channels: [], hintSeen: true, searchHintSeen: true };
+  let battery = null;
+  await page.route('**/api/home/**', route => {
+    const url = new URL(route.request().url());
+    const reply = body => route.fulfill({ json: body });
+    if (url.pathname.endsWith('/catalogue')) return reply({ ok: true, layout, layoutVersion: 1,
+      apps: [{ id: 'app', title: 'App' }], devices: [], channels: [], sources: { channels: 0 }, order: { app: ['app', 'lg-home'] } });
+    if (url.pathname.endsWith('/guide')) return reply({ ok: true, guide: {} });
+    return reply({ ok: true, build: 'battery', layoutVersion: 1, remoteBattery: battery });
+  });
+  const beat = async () => {
+    const replied = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/beat');
+    await page.clock.fastForward(5000);
+    await replied;
+    await page.evaluate(() => 0);
+  };
+  const shown = () => page.evaluate(() => {
+    const b = document.getElementById('rbat');
+    if (getComputedStyle(b).display === 'none') return null;
+    return { text: document.getElementById('rbatPct').textContent, low: b.classList.contains('low'),
+      colour: getComputedStyle(b).color, label: b.getAttribute('aria-label') };
+  });
+  try {
+    await page.clock.install();
+    await page.goto(base + '/assets/home.html');
+    await page.waitForSelector('.tile');
+    if (await shown()) fail('shown before the heartbeat brought it');
+    battery = { level: 87, step: null, low: false };
+    await beat();
+    const pct = await shown();
+    if (!pct || pct.text !== '87%' || pct.low || pct.label !== 'Remote battery: 87%') fail('87% was shown as ' + JSON.stringify(pct));
+    battery = { level: null, step: 'mid', low: false };
+    await beat();
+    const mid = await shown();
+    if (!mid || mid.text !== 'Medium' || mid.low) fail('a MID step was shown as ' + JSON.stringify(mid));
+    battery = { level: null, step: 'low', low: true };
+    await beat();
+    const low = await shown();
+    if (!low || low.text !== 'Low' || !low.low || low.colour !== 'rgb(255, 138, 76)') fail('a LOW step was shown as ' + JSON.stringify(low));
+    battery = { level: 15, step: null, low: true };
+    await beat();
+    const lowPct = await shown();
+    if (!lowPct || lowPct.text !== '15%' || !lowPct.low) fail('15% was shown as ' + JSON.stringify(lowPct));
+    battery = null;
+    await beat();
+    if (await shown()) fail('still shown once the heartbeat brought none');
+  } catch (e) {
+    fail(e.message);
+  } finally { await page.close(); }
+}
+
+// The setting is offered only where the badge could ever show.
+async function visitHomeRemoteBatterySetting(browser, base, problems) {
+  const fail = what => problems.push('Home remote battery setting: ' + what);
+  for (const available of [true, false]) {
+    const page = await browser.newPage();
+    page.on('pageerror', e => problems.push('Home remote battery setting: ' + e.message));
+    const layout = { rows: ['app'], order: { app: [] }, sort: { app: 'custom' }, hidden: { app: [] }, channels: [],
+      hintSeen: true, searchHintSeen: true, remoteBattery: 'low' };
+    const saves = [];
+    await page.route('**/api/home**', async route => {
+      const url = new URL(route.request().url());
+      let body;
+      if (url.pathname === '/api/home') body = { ok: true, supported: { ok: true }, installed: true, enabled: true, active: true,
+        writable: true, layout, history: true, remoteBatteryAvailable: available };
+      else if (url.pathname.endsWith('/catalogue')) body = { ok: true, apps: [], channels: [], devices: [], layout, order: { app: ['lg-home'] } };
+      else if (url.pathname.endsWith('/layout')) {
+        const patch = route.request().postDataJSON();
+        saves.push(patch);
+        if (patch.remoteBattery) layout.remoteBattery = patch.remoteBattery;
+        body = { ok: true, layout: JSON.parse(JSON.stringify(layout)) };
+      } else body = { ok: true };
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+    });
+    try {
+      await page.goto(base + '/?tab=home');
+      await page.locator('#home-subnav button[data-home-view="behavior"]').click();
+      // Weather's row, beside it, shows once the tab has drawn.
+      await page.waitForFunction(() => { const s = document.getElementById('home-weather-sel'); return s && s.offsetParent; });
+      const sel = page.locator('#home-remote-battery-sel');
+      if (!available) {
+        if (await sel.isVisible()) fail('offered with no battery to show');
+      } else {
+        if (!await sel.isVisible()) fail('not offered with a remote whose battery is read');
+        else {
+          if (await sel.inputValue() !== 'low') fail('read ' + await sel.inputValue() + ' for When low');
+          const saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout');
+          await sel.selectOption('always');
+          await saved;
+          if (JSON.stringify(saves) !== '[{"remoteBattery":"always"}]') fail('choosing Always saved ' + JSON.stringify(saves));
+        }
+      }
+    } catch (e) {
+      fail(e.message);
+    } finally { await page.close(); }
+  }
+}
+
 async function visitHomeWeatherSetting(browser, base, problems) {
   const page = await browser.newPage();
   page.on('pageerror', e => problems.push('Home weather setting: ' + e.message));
@@ -406,6 +1391,7 @@ async function visitHomeWeatherSetting(browser, base, problems) {
   });
   try {
     await page.goto(base + '/?tab=home');
+    await page.locator('#home-subnav button[data-home-view="behavior"]').click();
     const sel = page.locator('#home-weather-sel');
     await page.waitForFunction(() => { const s = document.getElementById('home-weather-sel'); return s && !s.disabled && s.offsetParent; });
     if (await sel.inputValue() !== 'ha') fail('the source read ' + await sel.inputValue() + ' for Home Assistant');
@@ -471,6 +1457,9 @@ async function visitHomePreviewWebos4(browser, base, problems) {
     await page.clock.install();
     await page.goto(base + '/assets/home.html');
     await page.waitForSelector('.tile');
+    if (!await page.locator('.tile.dev.tuner .dhead .dico svg').count()) {
+      problems.push('Home preview on webOS 4: the TV tuner tile has no icon');
+    }
     await page.clock.fastForward(400);
     await page.waitForTimeout(100);
     const type = await page.evaluate(() => {
@@ -908,14 +1897,52 @@ async function visitHomeVisibility(browser, base, problems) {
     hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true,
     showLastOn: false, showAppCount: false, showCec: false };
   let version = 1, releaseCatalogue = null;
+  const zlib = require('zlib');
+  const crc32 = buf => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c ^= buf[i];
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const b = Buffer.alloc(12 + data.length);
+    b.writeUInt32BE(data.length, 0); b.write(type, 4, 4, 'ascii');
+    data.copy(b, 8); b.writeUInt32BE(crc32(b.subarray(4, 8 + data.length)), 8 + data.length);
+    return b;
+  };
+  const iconPng = (r, g, b, transBg) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(24, 0); ihdr.writeUInt32BE(24, 4); ihdr[8] = 8; ihdr[9] = 6;
+    const raw = Buffer.alloc(24 * (1 + 24 * 4));
+    for (let y = 0; y < 24; y++) {
+      const row = y * 97;
+      for (let x = 0; x < 24; x++) {
+        const inside = !transBg || (x >= 8 && x < 16 && y >= 8 && y < 16);
+        const o = row + 1 + x * 4;
+        raw[o] = r; raw[o + 1] = g; raw[o + 2] = b; raw[o + 3] = inside ? 255 : 0;
+      }
+    }
+    return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr),
+      chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+  };
+  const darkTransPng = iconPng(0, 0, 0, true), brightPng = iconPng(255, 255, 255, false);
   const reply = (route, body) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
   await page.route('**/api/home/**', route => {
-    const pathname = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const pathname = url.pathname;
+    if (pathname === '/api/home/icon') {
+      const body = url.searchParams.get('id') === 'airplay' ? darkTransPng : brightPng;
+      return route.fulfill({ contentType: 'image/png', body });
+    }
     if (pathname === '/api/home/now') return reply(route, { kind: 'input', port: 1, title: 'Player' });
     if (pathname === '/api/home/catalogue') {
-      const body = { ok: true, layout, layoutVersion: String(version), apps: [],
+      const body = { ok: true, layout, layoutVersion: String(version),
+        apps: [{ id: 'airplay', title: 'AirPlay', icon: '/api/home/icon?id=airplay' },
+          { id: 'opaque', title: 'Opaque', icon: '/api/home/icon?id=opaque' }],
         devices: [{ id: 'player', name: 'Player', port: 1, address: '1.0.0.0' }], channels: [],
-        sources: { channels: 0 }, order: { app: ['lg-home'], dev: ['player'], ch: [] } };
+        sources: { channels: 0 }, order: { app: ['airplay', 'opaque', 'lg-home'], dev: ['player'], ch: [] } };
       const snapshot = JSON.parse(JSON.stringify(body));
       releaseCatalogue = () => reply(route, snapshot);
       return;
@@ -923,16 +1950,28 @@ async function visitHomeVisibility(browser, base, problems) {
     return reply(route, { ok: true, build: 'one', layoutVersion: String(version) });
   });
   async function check(shown) {
-    const actual = await page.evaluate(() => ({
-      source: document.getElementById('srcTitle').textContent.trim(),
-      last: !!document.querySelector('.tile.dev.last'),
-      count: !!document.querySelector('[data-key="app"] h2 span'),
-      cec: document.querySelector('.tile.dev .st span').textContent.trim(),
-      clock: document.getElementById('clock').getBoundingClientRect().left
-    }));
+    const actual = await page.evaluate(() => {
+      const tile = document.querySelector('.tile.dev');
+      const pathEl = tile.querySelector('.path');
+      const st = tile.querySelector('.st');
+      const scale = document.getElementById('stage').getBoundingClientRect().width / 1920 || 1;
+      const tr = tile.getBoundingClientRect(), pr = pathEl.getBoundingClientRect(), sr = st.getBoundingClientRect();
+      return {
+        source: document.getElementById('srcTitle').textContent.trim(),
+        last: !!document.querySelector('.tile.dev.last'),
+        count: !!document.querySelector('[data-key="app"] h2 span'),
+        cec: tile.querySelector('.st span').textContent.trim(),
+        gap: Math.round((sr.top - pr.bottom) / scale * 10) / 10,
+        bottomPad: Math.round((tr.bottom - sr.bottom) / scale * 10) / 10,
+        clock: document.getElementById('clock').getBoundingClientRect().left
+      };
+    });
     if (actual.source !== (shown ? 'Player' : '') || actual.last !== shown || actual.count !== shown ||
         actual.cec !== (shown ? 'CEC 1.0.0.0' : '')) {
       problems.push('Home visibility: details did not follow the loaded switches: ' + JSON.stringify(actual));
+    }
+    if (!(actual.gap >= 10) || !(actual.bottomPad >= 16)) {
+      problems.push('Home visibility: input tile path and status are cramped: ' + JSON.stringify(actual));
     }
     return actual.clock;
   }
@@ -1002,6 +2041,24 @@ async function visitHomeVisibility(browser, base, problems) {
       titles: [].slice.call(document.querySelectorAll('.row > h2')).filter(h => h.offsetHeight).length
     }));
     if (!(alt.when < alt.source) || alt.titles) problems.push('Home visibility: Alternative View did not apply: ' + JSON.stringify(alt));
+    await page.waitForSelector('.tile.app img.dark-ico');
+    const iconBg = await page.evaluate(() => [].slice.call(document.querySelectorAll('.tile.app img')).map(i => ({
+      src: i.getAttribute('src'), dark: i.classList.contains('dark-ico'), bg: getComputedStyle(i).backgroundColor
+    })));
+    const ap = iconBg.find(i => i.src.includes('id=airplay')), op = iconBg.find(i => i.src.includes('id=opaque'));
+    if (!ap || !ap.dark || ap.bg !== 'rgb(236, 231, 223)' || !op || op.dark) {
+      problems.push('Home visibility: dark transparent icon check failed: ' + JSON.stringify(iconBg));
+    }
+    layout.showAppLabels = false;
+    version++;
+    await page.clock.fastForward(5000);
+    await release();
+    const labelBox = await page.evaluate(() => {
+      const stage = document.getElementById('stage');
+      const nm = document.querySelector('.tile.app .nm');
+      return { cls: stage.classList.contains('no-app-labels'), h: nm ? nm.offsetHeight : -1 };
+    });
+    if (!labelBox.cls || labelBox.h !== 0) problems.push('Home visibility: App labels off left app titles visible: ' + JSON.stringify(labelBox));
   } finally { await page.close(); }
 }
 
@@ -1227,6 +2284,59 @@ async function visitHomeGuide(browser, base, problems) {
   } finally { await page.close(); }
 }
 
+// A return comes as a relaunch and the page shown again, in either order: one
+// catalogue and one /now, and a catalogue with the rev the view has leaves
+// the rows as they are.
+async function visitHomeReturnOnce(browser, base, problems) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => problems.push('Home return: ' + e.message));
+  const layout = { rows: ['app', 'dev', 'ch'], order: { app: [], dev: [], ch: [] },
+    hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true };
+  const asked = { catalogue: 0, now: 0 };
+  await page.route('**/api/home/**', route => {
+    const url = new URL(route.request().url());
+    const reply = body => route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+    if (url.pathname.endsWith('/catalogue')) {
+      asked.catalogue++;
+      return reply({ ok: true, rev: 'r1', layoutVersion: '1', layout, apps: [{ id: 'app0', title: 'App 0' }], devices: [], channels: [],
+        sources: { channels: 0 }, order: { app: ['app0'], dev: [], ch: [] } });
+    }
+    if (url.pathname.endsWith('/now')) { asked.now++; return reply({ kind: null }); }
+    return reply({ ok: true, build: 'one' });
+  });
+  try {
+    const homeResponse = endpoint => page.waitForResponse(response => new URL(response.url()).pathname === '/api/home/' + endpoint);
+    const startNow = homeResponse('now');
+    await page.goto(base + '/assets/home.html');
+    await page.waitForSelector('.tile');
+    await startNow;
+    await page.evaluate(() => {
+      window.__hidden = false;
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__hidden });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => window.__hidden ? 'hidden' : 'visible' });
+      window.__tile = document.querySelector('.tile');
+    });
+    for (const order of [['shown', 'relaunch'], ['relaunch', 'shown']]) {
+      await page.evaluate(() => { window.__hidden = true; document.dispatchEvent(new Event('visibilitychange')); });
+      const before = Object.assign({}, asked);
+      const replies = Promise.all([homeResponse('catalogue'), homeResponse('now')]);
+      await page.evaluate(steps => {
+        for (const step of steps) {
+          if (step === 'relaunch') document.dispatchEvent(new Event('webOSRelaunch'));
+          else { window.__hidden = false; document.dispatchEvent(new Event('visibilitychange')); }
+        }
+      }, order);
+      await replies;
+      // Leave time for a duplicate request queued behind the first reply.
+      await page.waitForTimeout(300);
+      const what = order.join(' then ');
+      if (asked.catalogue - before.catalogue !== 1) problems.push('Home return: ' + what + ' asked for the catalogue ' + (asked.catalogue - before.catalogue) + ' times');
+      if (asked.now - before.now !== 1) problems.push('Home return: ' + what + ' asked what is on ' + (asked.now - before.now) + ' times');
+      if (!(await page.evaluate(() => document.querySelector('.tile') === window.__tile))) problems.push('Home return: ' + what + ' rebuilt the rows for the same catalogue');
+    }
+  } finally { await page.close(); }
+}
+
 // Glasshouse Home's fading and its Inputs row without the inputs that have
 // nothing plugged in, each where the layout asks for it.
 async function visitHomeFadeAndInputs(browser, base, problems) {
@@ -1235,6 +2345,8 @@ async function visitHomeFadeAndInputs(browser, base, problems) {
   const layout = { rows: ['app', 'dev', 'ch'], order: { app: [], dev: [], ch: [] },
     hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true, colours: null, fade: false, hideUnused: true };
   let version = 1;
+  let sleeps = 0;
+  let screenOff = false;
   let openFails = false;
   let holdCatalogue = null;
   const opened = [];
@@ -1253,7 +2365,7 @@ async function visitHomeFadeAndInputs(browser, base, problems) {
     }
     const body = pathname === '/api/home/catalogue' ? catalogue()
       : pathname === '/api/home/now' ? { kind: 'none' }
-      : { ok: true, build: 'one', layoutVersion: String(version) };
+      : { ok: true, build: 'one', layoutVersion: String(version), sleeps, screenOff };
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
   });
   const faded = () => page.evaluate(() => / ?faded/.test(document.documentElement.className));
@@ -1329,6 +2441,7 @@ async function visitHomeFadeAndInputs(browser, base, problems) {
 
     // Back on screen: dark while the rows and what was last on are refreshed, then in.
     await visible(true);
+    await waitUntil(page, faded, 2000);
     let releaseRows;
     holdCatalogue = new Promise(r => { releaseRows = r; });
     await visible(false);
@@ -1342,6 +2455,7 @@ async function visitHomeFadeAndInputs(browser, base, problems) {
     else if (!/\bin\b/.test(cls)) problems.push('Home fade: coming back did not use the fade in (' + cls + ')');
     // A refresh that does not come: in all the same, before long.
     await visible(true);
+    await waitUntil(page, faded, 2000);
     holdCatalogue = new Promise(r => { releaseRows = r; });
     await visible(false);
     await page.waitForTimeout(1000);
@@ -1349,6 +2463,16 @@ async function visitHomeFadeAndInputs(browser, base, problems) {
     releaseRows();
     holdCatalogue = null;
     await page.waitForTimeout(200);
+
+    // Screen off (TV into standby): stays as it was, and waking shows it without a fade.
+    sleeps++;
+    screenOff = true;
+    await visible(true);
+    await page.waitForTimeout(1200);
+    if (await faded()) problems.push('Home fade: screen going off darkened the view');
+    screenOff = false;
+    await visible(false);
+    if (await faded()) problems.push('Home fade: waking from standby left the view dark');
 
     // Arranging: the input with nothing plugged in shows, greyed out, and is not hidden on its own.
     layout.hideUnused = true;
@@ -1393,6 +2517,7 @@ async function visitHomeInputsEditor(browser, base, problems) {
   const layout = { rows: ['dev', 'app', 'ch'], order: { app: [], dev: [], ch: [] }, sort: { app: 'custom', dev: 'custom', ch: 'custom' },
     hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true, hideUnused: false };
   const saves = [];
+  await page.route('**/api/inputs', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, writable: true }) }));
   await page.route('**/api/home**', async route => {
     const pathname = new URL(route.request().url()).pathname;
     let body;
@@ -1410,17 +2535,21 @@ async function visitHomeInputsEditor(browser, base, problems) {
   });
   try {
     await page.goto(base + '/?tab=home');
-    const row = page.locator('details.home-row[data-kind="dev"]');
-    await row.locator('summary').click();
-    await row.locator('.home-tile').first().waitFor();
-    if (await row.locator('button#home-hide-unused.pill').count() !== 1) problems.push('Home inputs editor: the Inputs row has no On and Off switch for inputs with nothing connected');
-    const toggles = await row.locator('.home-tile').getByText(/^(Shown|Hidden)$/).count();
+    await page.locator('.home-row[data-kind="dev"]').waitFor();
+    if (await page.locator('details.home-row[data-kind="dev"]').count()) {
+      problems.push('Home inputs editor: per-input list remained expandable on the Home tab');
+    }
+    await page.goto(base + '/?tab=inputs');
+    const list = page.locator('#inputs-list');
+    await list.locator('.home-tile').first().waitFor();
+    if (await list.locator('button#home-hide-unused.pill').count() !== 1) problems.push('Home inputs editor: the Inputs tab has no On and Off switch for inputs with nothing connected');
+    const toggles = await list.locator('.home-tile').getByText(/^(Shown|Hidden)$/).count();
     if (toggles !== 2) problems.push('Home inputs editor: inputs did not each offer show or hide beside the switch (' + toggles + ')');
-    await row.locator('#home-hide-unused').click();
+    await list.locator('#home-hide-unused').click();
     const until = Date.now() + 5000;
-    while (Date.now() < until && !/Left out/.test(await row.textContent())) await page.waitForTimeout(100);
+    while (Date.now() < until && !/Left out/.test(await list.textContent())) await page.waitForTimeout(100);
     if (!saves.some(p => p.hideUnused === true)) problems.push('Home inputs editor: the switch did not save hideUnused');
-    const out = await row.locator('.home-tile').filter({ hasText: 'HDMI 2' }).getByText('Left out').count();
+    const out = await list.locator('.home-tile').filter({ hasText: 'HDMI 2' }).getByText('Left out').count();
     if (out !== 1) problems.push('Home inputs editor: the input with nothing connected was not marked Left out');
   } finally { await page.close(); }
 }
@@ -1434,19 +2563,28 @@ async function visitHomeColours(browser, base, problems) {
   await page.route('**/api/home/**', route => {
     const pathname = new URL(route.request().url()).pathname;
     const body = pathname === '/api/home/catalogue'
-      ? { ok: true, layout, layoutVersion: String(version), apps: [], devices: [], channels: [],
-          sources: { channels: 0 }, order: { app: ['lg-home'], dev: [], ch: [] } }
+      ? { ok: true, layout, layoutVersion: String(version), apps: [{ id: 'netflix', title: 'Netflix' }], devices: [], channels: [],
+          sources: { channels: 0 }, order: { app: ['netflix', 'lg-home'], dev: [], ch: [] } }
       : { ok: true, build: 'one', layoutVersion: String(version) };
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
   });
   const rgb = hex => 'rgb(' + hex.slice(1).match(/../g).map(v => parseInt(v, 16)).join(', ') + ')';
-  async function check(text, accent) {
-    const actual = await page.evaluate(() => ({
-      text: getComputedStyle(document.getElementById('clock')).color,
-      focus: getComputedStyle(document.querySelector('.tile.focus')).outlineColor
-    }));
+  const rgba = (hex, a) => 'rgba(' + hex.slice(1).match(/../g).map(v => parseInt(v, 16)).join(', ') + ', ' + a + ')';
+  const shadeRgb = (hex, f, a) => 'rgba(' + hex.slice(1).match(/../g).map(v => Math.round(parseInt(v, 16) * f)).join(', ') + ', ' + a + ')';
+  async function check(text, accent, focusBg, idleBg) {
+    const actual = await page.evaluate(() => {
+      const tiles = document.querySelectorAll('.row .tile');
+      return {
+        text: getComputedStyle(document.getElementById('clock')).color,
+        focus: getComputedStyle(document.querySelector('.tile.focus')).outlineColor,
+        focusBg: getComputedStyle(document.querySelector('.tile.focus')).backgroundColor,
+        idleBg: tiles[1] ? getComputedStyle(tiles[1]).backgroundColor : null
+      };
+    });
     if (actual.text !== rgb(text)) problems.push('Home colours: text ' + text + ' rendered as ' + actual.text);
     if (actual.focus !== rgb(accent)) problems.push('Home colours: accent ' + accent + ' rendered as ' + actual.focus);
+    if (focusBg && actual.focusBg !== focusBg) problems.push('Home colours: tile focus bg expected ' + focusBg + ', got ' + actual.focusBg);
+    if (idleBg && actual.idleBg !== idleBg) problems.push('Home colours: tile idle bg expected ' + idleBg + ', got ' + actual.idleBg);
   }
   try {
     await page.clock.install();
@@ -1466,6 +2604,23 @@ async function visitHomeColours(browser, base, problems) {
       await page.waitForFunction(expected => getComputedStyle(document.getElementById('clock')).color === expected, rgb(text));
       await check(text, colours ? colours.accent : text);
     }
+    // Custom tile highlight fill applies in standard view, Alternative View, and resets to the view default.
+    layout.tileHighlight = '#1c4f82';
+    version++;
+    await page.clock.fastForward(5000);
+    await page.waitForFunction(expected => getComputedStyle(document.querySelector('.tile.focus')).backgroundColor === expected, rgba('#1c4f82', 0.86));
+    await check('#ece7df', '#ece7df', rgba('#1c4f82', 0.86));
+    layout.view = 'alternative';
+    layout.colours = { text: '#d4e6f4', accent: '#5fc4ee' };
+    version++;
+    await page.clock.fastForward(5000);
+    await page.waitForSelector('#stage.alternative .tile:not(.focus)');
+    await check('#d4e6f4', '#5fc4ee', rgba('#1c4f82', 0.86), shadeRgb('#1c4f82', 0.6, 0.45));
+    layout.tileHighlight = null;
+    version++;
+    await page.clock.fastForward(5000);
+    await page.waitForFunction(expected => getComputedStyle(document.querySelector('.tile.focus')).backgroundColor === expected, 'rgba(20, 19, 16, 0.86)');
+    await check('#d4e6f4', '#5fc4ee', 'rgba(20, 19, 16, 0.86)', 'rgba(12, 11, 10, 0.45)');
   } finally { await page.close(); }
 }
 
@@ -1474,7 +2629,7 @@ async function visitHomeArrangement(browser, base, problems) {
   page.on('pageerror', e => problems.push('Home arranging: ' + e.message));
   const layout = {
     rows: ['app', 'dev', 'ch'], order: { app: [], dev: [], ch: [] },
-    hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true
+    hidden: { app: [], dev: [], ch: [] }, folder: [], channels: [], hintSeen: true, searchHintSeen: true
   };
   const defaultOrder = ['netflix', 'youtube', 'lg-home'];
   const saves = [];
@@ -1500,10 +2655,12 @@ async function visitHomeArrangement(browser, base, problems) {
         layout.rows = ['app', 'dev', 'ch'];
         layout.order = { app: [], dev: [], ch: [] };
         layout.hidden = { app: [], dev: [], ch: [] };
+        layout.folder = [];
       } else {
         if (patch.order) Object.assign(layout.order, patch.order);
         if (patch.rows) layout.rows = patch.rows;
         if (patch.hidden) layout.hidden = patch.hidden;
+        if (patch.folder) layout.folder = patch.folder;
       }
       body = { ok: true, layout };
     }
@@ -1550,6 +2707,31 @@ async function visitHomeArrangement(browser, base, problems) {
     await saved;
     await resetCatalogue;
     await page.waitForTimeout(50);
+    // Up from the top row reaches the bottom bar without losing the focused app, and Down returns.
+    await page.keyboard.press('ArrowUp');
+    if (!await page.locator('#btnHide.focus').count()) {
+      problems.push('Home arranging: Up from top row did not focus the bottom bar');
+    }
+    await page.keyboard.press('ArrowDown');
+    if (await page.locator('#banner .btn.focus').count()) {
+      problems.push('Home arranging: Down did not return from the top-row bar jump');
+    }
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('ArrowRight');
+    if (!await page.locator('#btnFolder.focus').count()) {
+      problems.push('Home arranging: Right did not focus Into or out of More apps');
+    }
+    await page.keyboard.press('Enter');
+    if (!await page.locator('#bannerState', { hasText: '(in More apps)' }).count()) {
+      problems.push('Home arranging: Into or out of More apps from top row did not folder the app');
+    }
+    // Green toggles More apps even while a tile is picked up, dropping the held state.
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 404, bubbles: true })));
+    if (await page.locator('.tile.held').count() || !await page.locator('#bannerState', { hasText: 'YouTube (in More apps)' }).count()) {
+      problems.push('Home arranging: Green key did not folder the held app cleanly');
+    }
     // An update noticed while arranging must still reload after arranging ends.
     build = 'second';
     const beat = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/beat');
@@ -1700,6 +2882,53 @@ async function visitHomeUpDown(browser, base, problems) {
   }
 }
 
+// The More apps grid holds fewer cards than icons a line; the keys follow the lines it shows.
+async function visitHomeFolderKeys(browser, base, problems) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => problems.push('Home More apps keys: ' + e.message));
+  const apps = [];
+  for (let i = 0; i < 8; i++) apps.push({ id: 'app' + i, title: 'App ' + i });
+  const layout = { rows: ['app'], order: { app: [] }, hidden: { app: [] }, channels: [], appCards: true,
+    folder: apps.map(a => a.id), hintSeen: true, searchHintSeen: true };
+  await page.route('**/api/home/**', route => {
+    const url = new URL(route.request().url());
+    const reply = body => route.fulfill({ json: body });
+    if (url.pathname.endsWith('/catalogue')) return reply({ ok: true, layout, layoutVersion: 1, apps, channels: [], devices: [],
+      order: { app: apps.map(a => a.id) } });
+    if (url.pathname.endsWith('/now')) return reply({});
+    return reply({ ok: true, build: 'folderkeys', layoutVersion: 1 });
+  });
+  const focused = () => page.evaluate(() => {
+    const t = document.querySelector('#folderGrid .tile.focus');
+    if (!t) return null;
+    const r = t.getBoundingClientRect();
+    return { f: +t.getAttribute('data-f'), top: r.top, left: r.left, right: r.right };
+  });
+  const press = async key => { await page.keyboard.press(key); await page.waitForTimeout(400); };
+  try {
+    await page.goto(base + '/assets/home.html');
+    await page.waitForSelector('#rows .tile.focus');
+    await press('Enter');
+    await page.waitForSelector('#folderGrid .tile.focus');
+    await press('ArrowRight');
+    const above = await focused();
+    await press('ArrowDown');
+    const below = await focused();
+    if (!above || !below || below.top <= above.top) problems.push('Home More apps keys: Down did not reach the next line of cards');
+    else if (Math.min(above.right, below.right) - Math.max(above.left, below.left) <= 0) {
+      problems.push('Home More apps keys: Down went to app ' + below.f + ', not the one under app ' + above.f);
+    }
+    await press('ArrowUp');
+    const back = await focused();
+    if (!back || !above || back.f !== above.f) problems.push('Home More apps keys: Up did not return to app ' + (above && above.f));
+    for (let i = 0; i < 9; i++) await press('ArrowRight');
+    const end = await focused(), first = await page.evaluate(() => document.querySelector('#folderGrid .tile').getBoundingClientRect().top);
+    if (!end || end.top !== first) problems.push('Home More apps keys: Right went past the end of the first line');
+  } finally {
+    await page.close();
+  }
+}
+
 async function visitHomeOrder(browser, base, problems) {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
   page.on('pageerror', e => problems.push('Home order: ' + e.message));
@@ -1709,16 +2938,28 @@ async function visitHomeOrder(browser, base, problems) {
   let pauseSave = false, pauseCatalogue = false, saveHeld, catalogueHeld;
   const saveReady = new Promise(resolve => { saveHeld = resolve; });
   const catalogueReady = new Promise(resolve => { catalogueHeld = resolve; });
+  let wallChoice = 'shuffle';
+  const wallSaves = [];
   await page.route('**/api/home**', async route => {
     const pathname = new URL(route.request().url()).pathname;
     // The server sends a Last opened row in that order: here, YouTube was opened last.
     const order = { app: layout.sort.app === 'recent' ? ['two', 'one', 'lg-home'] : ['one', 'two', 'lg-home'], dev: [], ch: [] };
     const catalogue = { ok: true, apps: [{ id: 'one', title: 'One' }, { id: 'two', title: 'Two' }], devices: [], channels: [],
       sources: { channels: 0 }, order, layout };
+    const wallpapers = { choice: wallChoice, choices: ['black', 'landscape', 'abstract', 'own', 'shuffle', 'video'], pictures: [], videoUrls: [] };
     let body = { ok: true };
     if (pathname === '/api/home') body = Object.assign({ ok: true, supported: { ok: true }, enabled: true, active: true,
-      writable: true, layout, history: true }, new URL(route.request().url()).searchParams.get('with') ? { catalogue, channels: [] } : {});
+      writable: true, layout, wallpapers, history: true }, new URL(route.request().url()).searchParams.get('with') ? { catalogue, channels: [] } : {});
     else if (pathname === '/api/home/catalogue') body = catalogue;
+    else if (pathname === '/api/home/wallpapers') {
+      const patch = route.request().postDataJSON();
+      wallSaves.push(patch);
+      if (patch && patch.choose === 'video') body = { ok: false, error: 'Add at least one video URL first.' };
+      else {
+        if (patch && patch.choose) wallChoice = patch.choose;
+        body = { ok: true, wallpapers: Object.assign({}, wallpapers, { choice: wallChoice }) };
+      }
+    }
     else if (pathname === '/api/home/layout') {
       const patch = route.request().postDataJSON();
       saves.push(patch);
@@ -1813,6 +3054,37 @@ async function visitHomeOrder(browser, base, problems) {
     await saved;
     if (saves[saves.length - 1].sort.app !== 'custom') problems.push('Home order: the Home tab did not save Your order');
 
+    // A card's grip drags it into the row's order, after the card it is dropped on.
+    // Reloaded first, so the save's own reload has finished drawing the cards.
+    await page.goto(base + '/?tab=home');
+    await page.locator('details.home-row[data-kind="app"] summary').click();
+    await page.waitForSelector('#home-rows .home-row[data-kind="app"] .home-grip');
+    const appCards = page.locator('#home-rows .home-row[data-kind="app"] .home-tile[data-home-app]');
+    const cardCount = await appCards.count();
+    if (cardCount !== 3) problems.push('Home order: the Apps row showed ' + cardCount + ' cards with a grip');
+    const dropBox = await appCards.nth(1).boundingBox();
+    saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout');
+    await appCards.nth(0).locator('.home-grip').dragTo(appCards.nth(1), { targetPosition: { x: dropBox.width - 12, y: 20 } });
+    await saved;
+    const dragged = saves[saves.length - 1].order && saves[saves.length - 1].order.app;
+    if (JSON.stringify(dragged) !== JSON.stringify(['two', 'one', 'lg-home'])) {
+      problems.push('Home order: dragging an app card did not save its new place: ' + JSON.stringify(dragged));
+    }
+
+    // Right to left, as in Arabic, a card's left half is the later one.
+    await page.goto(base + '/?tab=home');
+    await page.evaluate(() => document.documentElement.setAttribute('dir', 'rtl'));
+    await page.locator('details.home-row[data-kind="app"] summary').click();
+    await page.waitForSelector('#home-rows .home-row[data-kind="app"] .home-grip');
+    const savesBefore = saves.length;
+    saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout', { timeout: 5000 }).catch(() => null);
+    await appCards.nth(0).locator('.home-grip').dragTo(appCards.nth(1), { targetPosition: { x: 12, y: 20 } });
+    await saved;
+    const rtlDragged = saves.length > savesBefore && saves[saves.length - 1].order && saves[saves.length - 1].order.app;
+    if (JSON.stringify(rtlDragged) !== JSON.stringify(['two', 'one', 'lg-home'])) {
+      problems.push('Home order: right to left, dropping on a card\'s left half did not put the app after it: ' + JSON.stringify(rtlDragged));
+    }
+
     layout.folder = ['two'];
     layout.hiddenRows = ['ch'];
     await page.goto(base + '/assets/dashboard.html?tab=home');
@@ -1841,6 +3113,19 @@ async function visitHomeOrder(browser, base, problems) {
       await page.keyboard.press('ArrowLeft');
       await page.locator('#rows .row.sel').filter({ hasText: new RegExp('^' + name) }).waitFor();
     }
+    // Pictures on "Your own, shuffled" with no video URLs must wrap to Landscape rather than requesting "video" (#1711).
+    const picRow = page.locator('#rows .row').filter({ hasText: /^Pictures/ }).first();
+    await picRow.click();
+    if (!(await picRow.innerText()).includes('Your own, shuffled')) {
+      problems.push('Home order: Pictures row did not start on Your own, shuffled');
+    }
+    saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/wallpapers');
+    await page.keyboard.press('Enter');
+    await saved;
+    if (!wallSaves.length || wallSaves[wallSaves.length - 1].choose !== 'landscape') {
+      problems.push('Home order: Pictures cycling from Your own, shuffled did not skip video without URLs: ' + JSON.stringify(wallSaves));
+    }
+    await picRow.filter({ hasText: 'Landscape' }).waitFor();
   } finally { await page.close(); }
 }
 
@@ -1849,7 +3134,8 @@ async function visitHomeEditor(browser, base, problems) {
   const page = await browser.newPage();
   page.on('pageerror', e => problems.push('Home editor: ' + e.message));
   let layout = { rows: ['app', 'dev', 'ch'], order: { app: [], dev: [], ch: [] },
-    hidden: { app: [], dev: [], ch: [] }, channels: ['a'], hintSeen: true, searchHintSeen: true };
+    hidden: { app: [], dev: [], ch: [] }, channels: ['a'], appNames: {}, hintSeen: true, searchHintSeen: true };
+  const baseApps = [{ id: 'one', title: 'One' }, { id: 'two', title: 'Two' }];
   const channels = ['a', 'b', 'c'].map(id => ({ id, name: id.toUpperCase(), number: id }));
   const saves = [];
   let release = null, refuse = false, pendingRestore = false, portChanged = false;
@@ -1858,7 +3144,9 @@ async function visitHomeEditor(browser, base, problems) {
     let body;
     if (pathname === '/api/home') body = { ok: true, supported: { ok: !portChanged }, installed: true,
       enabled: !pendingRestore, restorePending: pendingRestore, active: true, writable: true, layout, history: true };
-    else if (pathname.endsWith('/catalogue')) body = { ok: true, apps: [{ id: 'one', title: 'One' }, { id: 'two', title: 'Two' }], devices: [],
+    else if (pathname.endsWith('/catalogue')) body = { ok: true,
+      apps: baseApps.map(a => layout.appNames[a.id] ? { id: a.id, title: layout.appNames[a.id], defaultTitle: a.title, renamed: true } : a),
+      devices: [],
       channels: channels.filter(c => layout.channels.includes(c.id)),
       order: { app: layout.order.app.length ? layout.order.app : ['one', 'two', 'lg-home'], dev: [], ch: layout.channels }, layout };
     else if (pathname.endsWith('/channels')) body = { ok: true, channels };
@@ -1869,6 +3157,8 @@ async function visitHomeEditor(browser, base, problems) {
       else {
         if (patch.channels) layout.channels = patch.channels;
         if (patch.order) Object.assign(layout.order, patch.order);
+        if (patch.appNames) Object.entries(patch.appNames).forEach(([k, v]) => { if (v) layout.appNames[k] = v; else delete layout.appNames[k]; });
+        if (typeof patch.showAppLabels === 'boolean') layout.showAppLabels = patch.showAppLabels;
         body = { ok: true, layout: JSON.parse(JSON.stringify(layout)) };
         if (saves.length === 1) await new Promise(resolve => { release = resolve; });
       }
@@ -1901,13 +3191,29 @@ async function visitHomeEditor(browser, base, problems) {
     const refused = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout');
     await appRows.first().getByRole('button', { name: 'Later', exact: true }).click();
     await refused; await ready();
-    if (await appRows.first().locator('[translate="no"]').textContent() !== 'One') problems.push('Home editor: refused move remained visible');
+    if (await appRows.first().locator('[translate="no"]').inputValue() !== 'One') problems.push('Home editor: refused move remained visible');
+    refuse = false;
+    const appName = appRows.first().locator('.home-app-name');
+    const renameSave = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout');
+    await appName.fill('Custom One');
+    await appName.press('Enter');
+    await renameSave;
+    if (JSON.stringify(saves[saves.length - 1]) !== JSON.stringify({ appNames: { one: 'Custom One' } })) {
+      problems.push('Home editor: renaming an app did not save appNames: ' + JSON.stringify(saves[saves.length - 1]));
+    }
+    await page.locator('#home-subnav button[data-home-view="behavior"]').click();
+    const labelSave = page.waitForResponse(r => new URL(r.url()).pathname === '/api/home/layout');
+    await page.locator('#home-show-app-labels').click();
+    await labelSave;
+    if (JSON.stringify(saves[saves.length - 1]) !== JSON.stringify({ showAppLabels: false })) {
+      problems.push('Home editor: toggling App labels did not save showAppLabels');
+    }
     pendingRestore = true;
     await page.reload();
     // The initial button is enabled before the Home status has arrived.
     await page.waitForFunction(() => {
       const button = document.querySelector('#home-switch');
-      return button && !button.disabled && button.textContent === 'Retry restoring LG Home';
+      return button && !button.disabled && button.querySelector('.hm-name')?.textContent === 'Retry restoring LG Home';
     }, null, { timeout: 10000 });
     pendingRestore = false; portChanged = true;
     await page.reload();
@@ -1963,6 +3269,7 @@ async function visitHomeUploads(browser, base, problems) {
   try {
     await page.goto(base + '/?tab=home');
     await page.waitForFunction(() => typeof homeStatus !== 'undefined' && homeStatus && homeCat);
+    await page.locator('#home-subnav button[data-home-view="appearance"]').click();
     // With None chosen, the pictures' settings are not shown; Pictures shows
     // the sets, without Black, which None is.
     await page.waitForSelector('#home-bg-kind button');
@@ -1980,6 +3287,7 @@ async function visitHomeUploads(browser, base, problems) {
     await (await chooser).setFiles(path.join(ASSETS, 'dashboard-app/assets/icon130.png'));
     await sent;
     await observer.goto(base + '/?tab=home');
+    await observer.locator('#home-subnav button[data-home-view="appearance"]').click();
     await card(observer, 'morning').locator('.wall-sending').waitFor();
     if (!await card(observer, 'evening').locator('.wall-screen').isDisabled()) problems.push('Home uploads: another tab did not show the pending upload');
     release();
@@ -2063,6 +3371,7 @@ async function visitHomeShuffle(browser, base, problems) {
   try {
     await page.goto(base + '/?tab=home');
     await page.waitForFunction(() => typeof homeStatus !== 'undefined' && homeStatus && homeCat);
+    await page.locator('#home-subnav button[data-home-view="appearance"]').click();
     await page.locator('#home-wall-choice button', { hasText: 'Your own, shuffled' }).click();
     await page.waitForSelector('#home-shuffle-add:not(:disabled)');
     if (await page.locator('#home-walls').isVisible()) problems.push('Home shuffle: the times of day showed with the collection chosen');
@@ -2133,7 +3442,7 @@ async function visitHomeLauncher(browser, base, problems) {
   page.on('pageerror', e => problems.push('Home launcher: ' + e.message));
   const layout = { rows: ['app', 'dev', 'ch'], order: { app: [], dev: [], ch: [] },
     hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true };
-  let kept = [], chosen = null, launcherUpload = true;
+  let kept = [], chosen = null, launcherUpload = true, enabled = true, barOffered = false, barEnabled = false;
   const sent = [];
   const minimal = { id: 'minimal', kind: 'builtin', title: 'Glasshouse Minimal', source: 'builtin' };
   const status = () => ({ chosen, launchers: [minimal].concat(kept).map(l => Object.assign({}, l, { chosen: l.id === chosen })) });
@@ -2147,8 +3456,24 @@ async function visitHomeLauncher(browser, base, problems) {
       else if (req.remove) { kept = kept.filter(l => l.id !== req.remove); if (chosen === req.remove) chosen = null; }
       else if ('choose' in req) chosen = req.choose || null;
       body = { ok: true, launchers: status() };
+    } else if (pathname === '/api/home/enable') {
+      sent.push('enable');
+      barEnabled = false;
+      enabled = true;
+      body = { ok: true };
+    } else if (pathname === '/api/home/disable') {
+      sent.push('disable');
+      enabled = false;
+      body = { ok: true };
+    } else if (pathname === '/api/home/bar') {
+      const req = route.request().postDataJSON();
+      sent.push('bar:' + Boolean(req.on));
+      barEnabled = Boolean(req.on);
+      if (barEnabled) enabled = false;
+      body = { ok: true };
     } else if (pathname === '/api/home') {
-      body = { ok: true, supported: { ok: true }, installed: true, enabled: true, active: true, writable: true, layout,
+      body = { ok: true, supported: { ok: true }, installed: true, enabled, active: enabled, writable: true, layout,
+        bar: barOffered ? { offered: true, enabled: barEnabled, standing: 'supported' } : { offered: false, enabled: false },
         launchers: status(), launcherUpload, wallpapers: { choices: ['black'], choice: 'black', slots: {} } };
     } else {
       body = { ok: true, layout, apps: [], devices: [], channels: [], order: { app: [], dev: [], ch: [] }, sources: { channels: 0 } };
@@ -2156,12 +3481,16 @@ async function visitHomeLauncher(browser, base, problems) {
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
   });
   const keptRow = title => page.locator('#home-launchers .prot-row', { hasText: title });
-  const stateNames = re => page.waitForFunction(r => new RegExp(r).test(document.getElementById('home-state').textContent), re.source);
+  const stateNames = re => page.waitForFunction(r => new RegExp(r).test(document.getElementById('home-state-desc').textContent), re.source);
   const marked = async id => /\bon\b/.test(await page.locator('#' + id).getAttribute('class'));
   try {
     await page.goto(base + '/?tab=home');
-    await page.waitForFunction(() => typeof homeStatus !== 'undefined' && homeStatus && document.getElementById('home-mode-minimal').textContent === 'Glasshouse Minimal');
-    const names = await page.locator('#home-mode-btns button').allTextContents();
+    await page.waitForFunction(() => {
+      const name = document.querySelector('#home-mode-minimal .hm-name');
+      return typeof homeStatus !== 'undefined' && homeStatus && name && name.textContent === 'Glasshouse Minimal';
+    });
+    // Those shown: Glasshouse Bar is offered only where the input bar is.
+    const names = await page.locator('#home-mode-btns button:not([hidden]) .hm-name').allTextContents();
     if (names.join() !== 'LG Home,Glasshouse Home,Glasshouse Minimal,Custom') problems.push('Home launcher: the choices read ' + names.join());
     if (await page.locator('#home-launcher').isVisible()) problems.push('Home launcher: Custom\'s settings showed with Glasshouse Home chosen');
     // Custom with none set up opens its settings, and chooses nothing.
@@ -2197,6 +3526,34 @@ async function visitHomeLauncher(browser, base, problems) {
     await stateNames(/ha\.local:8123/);
     if (sent.join() !== '{"choose":"own"}') problems.push('Home launcher: Custom with one set up sent ' + sent.join());
     await page.locator('#home-launcher').waitFor();
+    // All five launcher choices act on a single click, including from LG Home and Glasshouse Bar.
+    barOffered = true;
+    await page.evaluate(() => loadHome());
+    await page.locator('#home-mode-bar').waitFor({ state: 'visible' });
+    sent.length = 0;
+    await page.locator('#home-mode-lg').click();
+    await page.waitForFunction(() => /\bon\b/.test(document.getElementById('home-mode-lg').className));
+    if (sent.join() !== 'disable') problems.push('Home launcher: single-click LG Home sent ' + sent.join());
+    sent.length = 0;
+    await page.locator('#home-switch').click();
+    await page.waitForFunction(() => /\bon\b/.test(document.getElementById('home-switch').className));
+    if (sent.join() !== '{"choose":false},enable') problems.push('Home launcher: single-click Glasshouse Home from LG Home sent ' + sent.join());
+    sent.length = 0;
+    await page.locator('#home-mode-bar').click();
+    await page.waitForFunction(() => /\bon\b/.test(document.getElementById('home-mode-bar').className));
+    if (sent.join() !== 'bar:true') problems.push('Home launcher: single-click Glasshouse Bar sent ' + sent.join());
+    sent.length = 0;
+    await page.locator('#home-mode-minimal').click();
+    await page.waitForFunction(() => /\bon\b/.test(document.getElementById('home-mode-minimal').className));
+    if (sent.join() !== '{"choose":"minimal"},enable') problems.push('Home launcher: single-click Glasshouse Minimal from Bar sent ' + sent.join());
+    sent.length = 0;
+    await page.locator('#home-mode-lg').click();
+    await page.waitForFunction(() => /\bon\b/.test(document.getElementById('home-mode-lg').className));
+    if (sent.join() !== 'disable') problems.push('Home launcher: single-click LG Home from Minimal sent ' + sent.join());
+    sent.length = 0;
+    await page.locator('#home-mode-launcher').click();
+    await page.waitForFunction(() => /\bon\b/.test(document.getElementById('home-mode-launcher').className));
+    if (sent.join() !== '{"choose":"own"},enable') problems.push('Home launcher: single-click Custom from LG Home sent ' + sent.join());
     launcherUpload = false;
     await page.evaluate(() => loadHome());
     await page.locator('#home-launcher-upload-off').waitFor();
@@ -2245,6 +3602,7 @@ async function visitHomeAvailability(browser, base, problems) {
     { name: 'LG\'s Home only', st: { available: true, enabled: false, lgHomeAvailable: true, lgHome: lgHome(false), homeAutoLaunch: false }, glasshouse: false },
     { name: 'webOS 10\'s banner', st: { available: true, enabled: false, lgHomeAvailable: true, homeAutoLaunch: false,
       lgHome: lgHome(false, { choice: 'black', own: false, width: 3492, height: 1685 }) }, glasshouse: false, banner: true },
+    { name: 'LG Home on supported TV', st: { available: true, enabled: false, lgHomeAvailable: true, lgHome: lgHome(false), homeAutoLaunch: false }, glasshouse: true },
     { name: 'Glasshouse Home on', st: { available: true, enabled: true, lgHomeAvailable: true, lgHome: lgHome(true) }, glasshouse: true },
     // Keep restartsApps coverage alongside webOS 6 standalone (keeps preview options) and webOS 4 (hides them).
     { name: 'restartsApps', st: { available: true, enabled: true, lgHomeAvailable: true, lgHome: lgHome(true),
@@ -2281,12 +3639,21 @@ async function visitHomeAvailability(browser, base, problems) {
       if (c.glasshouse && await page.locator('#home-restart-note').isVisible() !== restarts) {
         fail('the note that a switch closes apps ' + (restarts ? 'missing' : 'shown on a TV it does not apply to'));
       }
+      if (c.glasshouse && await page.locator('#home-exp').isVisible() !== !!st.enabled) {
+        fail('the experimental note ' + (st.enabled ? 'missing' : 'shown with LG Home selected'));
+      }
+      if (c.glasshouse && !st.enabled && await page.locator('#home-state-desc').isVisible()) {
+        fail('the state description showed with LG Home selected');
+      }
+      if (c.glasshouse && st.enabled && (c.previewOptions !== undefined || st.homeAutoLaunch !== undefined)) {
+        await page.locator('#home-subnav button[data-home-view="behavior"]').click();
+      }
       if (c.previewOptions !== undefined) {
         for (const id of ['#home-preview-sound-row', '#home-preview-always-row', '#home-preview-tile-row']) {
           if (await page.locator(id).isVisible() !== c.previewOptions) fail(id + ' ' + (c.previewOptions ? 'missing' : 'shown'));
         }
       }
-      if (await page.locator('#disc-system-tiles').isVisible() === c.glasshouse) fail('system apps ' + (c.glasshouse ? 'shown with Glasshouse Home on' : 'missing'));
+      if (await page.locator('#disc-system-tiles').isVisible() === !!st.enabled) fail('system apps ' + (st.enabled ? 'shown with Glasshouse Home on' : 'missing'));
       if (st.homeAutoLaunch !== undefined && (!await page.locator('#home-autolaunch').isVisible() || await page.locator('#home-autolaunch').isDisabled()))
         fail('Open Home at power-on missing or unusable');
       if (!c.glasshouse && await page.locator('#home-picture-row').isVisible()) fail('Glasshouse Home\'s options shown without it');
@@ -2378,6 +3745,59 @@ async function visitAudioOverride(browser, base, problems) {
   await page.close();
 }
 
+// Issue #1984: the Audio tab's 8 s poll redrew the settings and readings even
+// when nothing had changed, moving the page under the pointer so a click aimed
+// at one setting landed on another.
+async function visitAudioPollStill(browser, base, problems) {
+  const page = await browser.newPage();
+  const fail = msg => problems.push('Audio poll: ' + msg);
+  page.on('pageerror', e => fail(e.message));
+  try {
+    await page.setViewportSize({ width: 1000, height: 500 });
+    const state = await page.request.get(base + '/api/audio?with=settings').then(r => r.json());
+    await page.route('**/api/audio*', route => route.request().method() === 'POST'
+      ? route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, status: state }) })
+      : route.fulfill({ contentType: 'application/json', body: JSON.stringify(state) }));
+    await page.goto(base + '/?tab=audio');
+    await page.waitForFunction(() => audioState && document.querySelectorAll('#audio-settings [data-lgs]').length);
+    const choice = (state.lgSettings || []).find(r => r.section === 'sound' && r.type === 'choice' && r.active !== false &&
+      r.choices && r.choices.length > 1);
+    if (!choice) return fail('the fake TV reports no sound setting with a choice to change');
+    // Scroll part way down the settings, mark the drawn nodes, then poll.
+    const mark = () => page.evaluate(() => {
+      document.querySelector('#audio-settings [data-lgs]').dataset.still = '1';
+      for (const id of ['audio-path', 'audio-formats', 'audio-playback']) if (q(id).firstElementChild) q(id).firstElementChild.dataset.still = '1';
+    });
+    const kept = id => page.evaluate(id => !!document.querySelector('#' + id + ' [data-still]'), id);
+    const poll = () => page.evaluate(() => loadAudio(true));
+    await page.evaluate(() => { const rows = document.querySelectorAll('#audio-settings .prot-row'); rows[rows.length - 1].scrollIntoView({ block: 'end' }); });
+    const y = await page.evaluate(() => window.scrollY);
+    if (!(y > 0)) fail('the Audio tab is not tall enough to scroll at 1000x500');
+    await mark();
+    await poll();
+    for (const id of ['audio-settings', 'audio-path', 'audio-formats', 'audio-playback'])
+      if (!await kept(id)) fail('a poll with nothing new redrew #' + id);
+    if (await page.evaluate(() => window.scrollY) !== y) fail('a poll with nothing new moved the page');
+    // A changed setting is drawn, and the page stays where it was.
+    const other = choice.choices.find(c => c.value !== choice.value).value;
+    choice.value = other;
+    await poll();
+    const shown = await page.locator('#audio-settings select[data-lgs="' + choice.id + '"]').inputValue();
+    if (shown !== other) fail('a poll did not show a changed setting');
+    if (await page.evaluate(() => window.scrollY) !== y) fail('a poll that redrew the settings moved the page');
+    // A list with focus is left alone until it loses it.
+    await page.locator('#audio-settings select[data-lgs="' + choice.id + '"]').focus();
+    await mark();
+    choice.value = choice.choices.find(c => c.value !== other).value;
+    await poll();
+    if (!await kept('audio-settings')) fail('a poll redrew the settings under a focused list');
+    await page.evaluate(() => document.activeElement.blur());
+    await poll();
+    if (await kept('audio-settings')) fail('the settings stayed stale after the focused list lost focus');
+  } catch (e) { fail(e.message); }
+  await page.close();
+}
+
 async function visitHomeReadiness(browser, base, problems) {
   const page = await browser.newPage();
   page.on('pageerror', e => problems.push('Home readiness: ' + e.message));
@@ -2412,6 +3832,43 @@ async function visitHomeReadiness(browser, base, problems) {
     await page.waitForSelector('.tile');
     await page.waitForTimeout(100);
     if (beats !== 1) problems.push('Home readiness: delayed first render did not immediately send a heartbeat');
+  } finally { await page.close(); }
+}
+
+// The key that ends the screen saver reaches Home before its heartbeat hears
+// the screen saver has gone: it only wakes the screen. Back then opened Recents.
+async function visitHomeSaverWake(browser, base, problems) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => problems.push('Home saver wake: ' + e.message));
+  let saver = true, beats = 0;
+  const reply = (route, body) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+  await page.route('**/api/home/**', route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/home/catalogue') return reply(route, {
+      ok: true, apps: [], devices: [], channels: [], sources: {}, order: { app: ['lg-home'], dev: [], ch: [] },
+      layout: { rows: ['app', 'dev', 'ch'], hidden: { app: [], dev: [], ch: [] }, channels: [], hintSeen: true, searchHintSeen: true }
+    });
+    if (pathname === '/api/home/beat') { beats++; return reply(route, { ok: true, covered: saver, saver, build: 'one' }); }
+    if (pathname === '/api/home/recents') return reply(route, { ok: true, apps: [] });
+    return reply(route, { ok: true, kind: null, build: 'one' });
+  });
+  const back = () => page.evaluate(() => {
+    for (const type of ['keydown', 'keyup']) document.dispatchEvent(new KeyboardEvent(type, { keyCode: 461 }));
+  });
+  try {
+    await page.goto(base + '/assets/home.html');
+    await page.waitForSelector('#rows .tile');
+    await page.waitForFunction(() => document.documentElement.classList.contains('resting'));
+    saver = false;
+    const heard = beats;
+    await back();
+    await waitUntil(page, () => beats > heard, 300);
+    if (beats === heard) problems.push('Home saver wake: the waking key did not ask at once whether the screen saver had gone');
+    await page.waitForFunction(() => !document.documentElement.classList.contains('resting'));
+    if (await page.locator('#stage.recents').count()) problems.push('Home saver wake: Back ending the screen saver opened Recents');
+    await back();
+    try { await page.waitForSelector('#stage.recents', { timeout: 5000 }); }
+    catch (e) { problems.push('Home saver wake: Back after the screen saver did not open Recents'); }
   } finally { await page.close(); }
 }
 
@@ -2854,7 +4311,7 @@ async function visitTvNonOled(browser, base, problems) {
 }
 
 /*
- * Internet TV on Glasshouse Home, its API answered here: the row with names
+ * IPTV on Glasshouse Home, its API answered here: the row with names
  * tidied, a stream previewed after its dwell with the lease taken, the
  * preview grown into the player without opening the stream again, the
  * channel list and a channel change releasing the last stream before the
@@ -2863,7 +4320,7 @@ async function visitTvNonOled(browser, base, problems) {
  */
 async function visitHomeInternetTv(browser, base, problems) {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
-  const fail = m => problems.push('Home Internet TV: ' + m);
+  const fail = m => problems.push('Home IPTV: ' + m);
   page.on('pageerror', e => fail(e.message));
   // What happened, in order: the page's releases and plays, and the stream requests answered here.
   const trace = [];
@@ -2931,6 +4388,18 @@ async function visitHomeInternetTv(browser, base, problems) {
     for (const code of list) for (const type of ['keydown', 'keyup']) document.dispatchEvent(new KeyboardEvent(type, { keyCode: code, bubbles: true }));
   }, codes);
   const key = code => keys([code]);
+  // Yellow lists the stream formats with the one playing in focus: the other one, then OK.
+  const otherFormat = async () => {
+    await key(405);
+    await page.waitForSelector('#player.list #clItems .cl.on');
+    const on = await page.locator('#clItems .cl.on').getAttribute('data-lp');
+    await keys([on === '0' ? 40 : 38, 13]);
+  };
+  // Back closes the band if it is up, then the player: the band shows itself on each channel change.
+  const leavePlayer = async () => {
+    if (/band/.test(await page.locator('#player').getAttribute('class'))) await key(461);
+    await key(461);
+  };
   const playing = () => page.locator('#pvVideo').dispatchEvent('playing');
   const fillsTile = () => page.evaluate(() => {
     const tile = document.querySelector('.row.active .tile.focus'), pv = document.getElementById('preview');
@@ -2942,7 +4411,7 @@ async function visitHomeInternetTv(browser, base, problems) {
     await page.goto(base + '/assets/home.html');
     await page.waitForSelector('.row[data-key="iptv"] .tile');
     const names = await page.locator('.row[data-key="iptv"] .tile .nm').allTextContents();
-    if (names[0] !== 'BBC News' || names[2] !== 'Guide') fail('row names ' + JSON.stringify(names));
+    if (names[0] !== 'BBC News' || names[2] !== 'IPTV Guide') fail('row names ' + JSON.stringify(names));
     await page.waitForFunction(() => window.played.includes('http://s.test/x1.m3u8'));
     if (streams[0] !== 'x1' || !(await page.evaluate(() => window.played)).includes('http://s.test/x1.m3u8')) fail('the focused channel was not previewed');
     if (!await waitUntil(page, () => leases.some(l => l.on === true && l.full === false))) fail('no lease while previewing');
@@ -2953,14 +4422,14 @@ async function visitHomeInternetTv(browser, base, problems) {
     if (streams.length !== 1) fail('the preview grown to the player opened the stream again');
     if (!await waitUntil(page, () => leases.some(l => l.full === true))) fail('the player did not say it is full screen');
     await page.waitForFunction(() => document.getElementById('bdFmt').textContent.includes('Yellow: play as MPEG-TS'));
-    await key(405);
+    await otherFormat();
     await page.waitForFunction(() => /x1\.ts/.test(document.getElementById('pvVideo').getAttribute('src')));
     await playing();
     if (!(await page.locator('#bdFmt').textContent()).includes('Yellow: play as HLS')) fail('Yellow did not switch the adopted preview to MPEG-TS');
 
     refuseOutput = true;
     const beforeRefused = streams.length;
-    await key(405);
+    await otherFormat();
     await page.waitForFunction(() => document.getElementById('pmsg').textContent.includes('That didn’t save'));
     if (streams.length !== beforeRefused) fail('a refused format save silently reopened the old stream');
     await key(13);
@@ -2970,9 +4439,9 @@ async function visitHomeInternetTv(browser, base, problems) {
 
     holdOutput = true;
     const pendingOutput = page.waitForRequest(r => new URL(r.url()).pathname === '/api/iptv/output');
-    await key(405);
+    await otherFormat();
     await pendingOutput;
-    await key(461);
+    await leavePlayer();
     await page.waitForFunction(() => !!document.getElementById('pvVideo').getAttribute('src'));
     await playing();
     await key(13);
@@ -2985,9 +4454,23 @@ async function visitHomeInternetTv(browser, base, problems) {
     if (streams.length !== beforeLate) fail('a late format save reopened a player that had been left');
     holdOutput = false;
 
+    // OK shows and hides the band, whichever it was.
+    const bandUp = async () => /band/.test(await page.locator('#player').getAttribute('class'));
+    const wasUp = await bandUp();
     await key(13);
+    await page.waitForSelector(wasUp ? '#player:not(.band)' : '#player.band');
+    if (/list/.test(await page.locator('#player').getAttribute('class'))) fail('OK in the player opened the channel list, not the band');
+    await key(13);
+    await page.waitForSelector(wasUp ? '#player.band' : '#player:not(.band)');
+    if (await bandUp()) await key(13);
+    await page.waitForSelector('#player:not(.band)');
+    await key(37);
     await page.waitForSelector('#player.list');
-    if (!/list/.test(await page.locator('#player').getAttribute('class'))) fail('OK in the player did not open the channel list');
+    if (/band/.test(await page.locator('#player').getAttribute('class'))) fail('the band came up with the channel list');
+    await key(39);
+    await page.waitForSelector('#player:not(.list)');
+    await key(37);
+    await page.waitForSelector('#player.list');
     const releasedBefore = await page.evaluate(() => window.released);
     await key(40);
     await key(13);
@@ -2997,6 +4480,10 @@ async function visitHomeInternetTv(browser, base, problems) {
     const asked = trace.lastIndexOf('request x2'), playedNext = trace.lastIndexOf('play http://s.test/x2.m3u8');
     const releasedAt = trace.slice(0, asked).lastIndexOf('release'), lastOld = trace.slice(0, asked).lastIndexOf('play http://s.test/x1.m3u8');
     if (!(releasedAt > lastOld && asked > releasedAt && playedNext > asked)) fail('the channel change did not release, then ask, then play: ' + trace.slice(-6).join(', '));
+    await page.waitForSelector('#player.band');
+    await key(461);
+    await page.waitForSelector('#player:not(.band)');
+    if (!/playing/.test(await page.locator('#stage').getAttribute('class'))) fail('Back with the band up left the player');
     await key(461);
     await page.waitForTimeout(300);
     if (/playing/.test(await page.locator('#stage').getAttribute('class'))) fail('Back did not close the player');
@@ -3011,7 +4498,7 @@ async function visitHomeInternetTv(browser, base, problems) {
     await page.waitForTimeout(1500);
     if (streams.length !== before + 1) fail('OK during the preview\'s dwell opened ' + (streams.length - before) + ' streams');
     if (!/full/.test(await page.locator('#preview').getAttribute('class'))) fail('a late preview timer took the player\'s picture back');
-    await key(461);
+    await leavePlayer();
     await page.waitForTimeout(300);
     await key(457);
     await page.waitForSelector('#guide .gc b');
@@ -3023,6 +4510,17 @@ async function visitHomeInternetTv(browser, base, problems) {
     await key(33);
     await waitUntil(page, async () => await guideRow() === '0');
     if (await guideRow() !== '0') fail('Channel up did not turn the guide back a page');
+    // A channel picked in the guide: Back goes back to the guide, on it.
+    await key(40);
+    await waitUntil(page, async () => await guideRow() === '1');
+    const picked = streams.length;
+    await key(13);
+    await waitUntil(page, () => streams.length > picked);
+    if (streams[streams.length - 1] !== 'x2') fail('OK in the guide did not play the channel');
+    await leavePlayer();
+    try { await page.waitForSelector('#stage.guiding #gBody .gr.focus', { timeout: 3000 }); }
+    catch (e) { fail('Back from a channel picked in the guide did not go back to the guide'); }
+    if (await guideRow() !== '1') fail('Back to the guide was not on the channel picked there');
     await key(461);
     await page.waitForTimeout(200);
     if (/guiding/.test(await page.locator('#stage').getAttribute('class'))) fail('Back did not close the guide');
@@ -3048,7 +4546,7 @@ async function visitHomeInternetTv(browser, base, problems) {
     const full = await page.locator('#preview').boundingBox();
     if (!full || full.width < 1900 || full.height < 1060) fail('the tile preview did not fill the screen');
     if (streams.length !== beforeTile) fail('opening the tile preview reopened its stream');
-    await key(461);
+    await leavePlayer();
     await waitUntil(page, fillsTile);
     if (!await fillsTile()) fail('Back did not return the stream to its tile');
     if (streams.length !== beforeTile) fail('returning to the tile reopened its stream');
@@ -3063,7 +4561,7 @@ async function visitHomeInternetTv(browser, base, problems) {
     await page.goto(base + '/assets/home.html');
     await loaded;
     await page.waitForSelector('.row[data-key="iptv"] .tile');
-    if (await page.locator('.row[data-key="iptv"] .tile .nm').first().textContent() !== 'Guide') fail('a lineup without favourites has no Guide tile');
+    if (await page.locator('.row[data-key="iptv"] .tile .nm').first().textContent() !== 'IPTV Guide') fail('a lineup without favourites has no IPTV Guide tile');
     await key(13);
     await page.waitForSelector('#stage.guiding .gr');
     await key(13);
@@ -3085,7 +4583,7 @@ async function visitHomeInternetTv(browser, base, problems) {
  * remote. Each edit is the POST the server would get.
  */
 async function visitIptvChannels(browser, base, problems) {
-  const fail = m => problems.push('Internet TV channels: ' + m);
+  const fail = m => problems.push('IPTV channels: ' + m);
   const posts = [];
   const channels = [
     { id: 'p1:x1', pl: 'p1', key: 'x1', sid: 's00000001', number: '101', name: 'Harbour News', group: 'UK | News' },
@@ -3202,7 +4700,7 @@ async function visitIptvChannels(browser, base, problems) {
         order: { iptv: ['p1:x2', 'p1:x1'] }, iptv: channels }
     } }));
     await page.goto(base + '/assets/dashboard.html?tab=home');
-    await page.locator('#rows .row').filter({ hasText: /^Internet TV/ }).first().click();
+    await page.locator('#rows .row').filter({ hasText: /^IPTV/ }).first().click();
     const peek = await page.locator('#hintPeek span').allTextContents();
     if (peek.join(',') !== 'World Today,Harbour News') fail('TV app: the row preview did not follow Last opened order: ' + peek.join(','));
     await page.keyboard.press('Enter');
@@ -3231,36 +4729,86 @@ async function visitIptvChannels(browser, base, problems) {
  * choice of LG's list or the input bar and the No Signal switch on Inputs; the remote's keys on
  * Remote, which is left out where a TV has none to set.
  */
+/*
+ * Use Home Assistant, switched off with nothing set up: saved at once, since
+ * Save & restart leaves Home Assistant's settings alone until an address or
+ * token is there, and a switch left for it came back On (#1934).
+ */
+async function visitHaUseSwitch(browser, base, problems) {
+  const page = await browser.newPage();
+  const fail = message => problems.push('Use Home Assistant: ' + message);
+  page.on('pageerror', error => fail(error.message));
+  const saves = [];
+  let enabled = true;
+  try {
+    await page.route('**/api/settings', async route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      try {
+        const s = await (await route.fetch()).json();
+        s.writable = true;
+        s.homeAssistant = { enabled, url: '', tokenSet: false, tlsRejectUnauthorized: true, configured: false, status: null };
+        await route.fulfill({ json: s });
+      } catch (e) { /* closed */ }
+    });
+    await page.route('**/api/ha/save', async route => {
+      const body = route.request().postDataJSON();
+      saves.push(body);
+      if (typeof body.enabled === 'boolean') enabled = body.enabled;
+      await route.fulfill({ json: { ok: true, enabled, url: '', tokenSet: false, tlsRejectUnauthorized: true, configured: false, status: null } });
+    });
+    await page.goto(base + '/?tab=mqtt');
+    await page.locator('#cfg-ha-enabled.good').waitFor();
+    await page.locator('#cfg-ha-enabled').click();
+    await page.locator('#cfg-ha-enabled:not(.good):enabled').waitFor();
+    if (saves.length !== 1 || saves[0].enabled !== false) fail('switching it off with nothing set up was not saved: ' + JSON.stringify(saves));
+    await page.reload();
+    await page.locator('#cfg-ha-enabled:not(.good):enabled').waitFor();
+  } catch (e) {
+    fail(e.message);
+  } finally {
+    await page.close();
+  }
+}
+
 async function visitInputsAndRemote(browser, base, problems) {
   const page = await browser.newPage();
   const fail = message => problems.push('Inputs and Remote: ' + message);
   page.on('pageerror', error => fail(error.message));
-  const noSignal = { ok: true, available: true, on: false, applied: false, restartPending: false };
-  const layout = { hidden: { dev: [] }, hideUnused: false };
+  const noSignal = { ok: true, available: true, on: false, mode: 'lg', applied: false, restartPending: false };
+  const layout = { hidden: { dev: [] }, hideUnused: false, deviceNames: {} };
+  const devices = [{ id: 'TV', name: 'Live TV', tuner: true }, { id: 'HDMI_1', name: 'Console', port: 1 }, { id: 'HDMI_2', name: 'HDMI 2', port: 2, unused: true }];
   const keys = [{ key: 'input', title: 'Input', action: 'lg' }, { key: 'netflix', title: 'Netflix', action: 'open', id: 'com.tvweb.inputbar', opens: 'Input bar' }];
   let hasKeys = true;
+  let hasQuickAccess = false;
+  let appReads = 0;
   const writes = [];
   try {
+    await page.route('**/api/remote/available', route => route.fulfill({ json: { ok: true, available: hasKeys || hasQuickAccess } }));
     await page.route('**/api/inputs', route => route.fulfill({ json: { ok: true, writable: true, noSignal, inputBar: { standing: 'tried', allowed: true, experimental: false } } }));
-    await page.route('**/api/home/catalogue', route => route.fulfill({ json: { ok: true, layout, order: { dev: ['HDMI_1', 'HDMI_2'] },
-      devices: [{ id: 'HDMI_1', name: 'Console', port: 1 }, { id: 'HDMI_2', name: 'HDMI 2', port: 2, unused: true }] } }));
+    await page.route('**/api/home/catalogue', route => route.fulfill({ json: { ok: true, layout, order: { dev: ['TV', 'HDMI_1', 'HDMI_2'] },
+      devices: devices.map(d => layout.deviceNames[d.id] ? Object.assign({}, d, { name: layout.deviceNames[d.id], defaultName: d.name }) : d) } }));
     await page.route('**/api/home/layout', async route => {
       const patch = route.request().postDataJSON();
       writes.push(patch);
       if (patch.hidden) layout.hidden = patch.hidden;
+      if (typeof patch.hideUnused === 'boolean') layout.hideUnused = patch.hideUnused;
+      if (typeof patch.inputBarTransparent === 'boolean') layout.inputBarTransparent = patch.inputBarTransparent;
+      if (patch.deviceNames) Object.assign(layout.deviceNames, patch.deviceNames);
       await route.fulfill({ json: { ok: true } });
     });
     await page.route('**/api/apps', async route => {
+      appReads++;
       // The page may close with this still on its way.
       try {
         const apps = await (await route.fetch()).json();
         apps.writable = true;
-        apps.quickAccess = null;
+        apps.quickAccess = hasQuickAccess ? { keys: [], choices: [] } : null;
         apps.remoteKeys = hasKeys ? { ok: true, supported: true, keys, choices: [] } : null;
         await route.fulfill({ json: apps });
       } catch (e) { /* closed */ }
     });
     await page.route('**/api/remotekeys', async route => {
+      if (route.request().method() !== 'POST') return route.continue();
       const set = route.request().postDataJSON();
       writes.push(set);
       keys[0] = set.action === 'lg' ? { key: 'input', title: 'Input', action: 'lg' }
@@ -3270,37 +4818,383 @@ async function visitInputsAndRemote(browser, base, problems) {
     await page.route('**/api/control', async route => {
       const command = route.request().postDataJSON();
       writes.push(command);
-      if (command.action === 'plainNoSignal') noSignal.on = command.value;
+      if (command.action === 'plainNoSignal') {
+        noSignal.mode = command.value === 'icon' ? 'icon' : (command.value === 'plain' || command.value === true ? 'plain' : 'lg');
+        noSignal.on = noSignal.mode !== 'lg';
+      }
       await route.fulfill({ json: Object.assign({ ok: true }, noSignal) });
     });
+    await page.goto(base + '/?tab=control');
+    await page.locator('#tab-btn-remote').waitFor({ state: 'visible' });
+    if (appReads) fail('opening Control fetched the Apps catalogue');
     await page.goto(base + '/?tab=inputs');
-    await page.locator('#inputs-list .prot-row').first().waitFor();
-    if (await page.locator('#inputs-list .prot-row').count() !== 3) fail('the inputs and their switch are not listed');
+    await page.locator('#inputs-list .home-tile').first().waitFor();
+    if (await page.locator('#inputs-list .home-tile').count() !== 3) fail('the inputs are not listed');
+    if (await page.locator('#inputs-list .home-tile .inp-ico svg').count() !== 3) fail('input cards have no device icons');
+    if (await page.locator('#inputs-list .home-tile').first().locator('.inp-status').count() !== 0) fail('Live TV card showed a connection status');
+    if (!await page.locator('#inputs-sort').isVisible() || !await page.locator('#home-hide-unused').isVisible()) fail('the input list options are missing');
     await page.locator('#inputs-list [data-dev="HDMI_2"]').click();
     await page.locator('#inputs-list [data-dev="HDMI_2"].idle').waitFor();
     if (JSON.stringify(writes[0]) !== JSON.stringify({ hidden: { dev: ['HDMI_2'] } })) fail('hiding an input did not save it');
-    // The Input key: LG's list or the bar, chosen here; another key that opens it is named.
-    await page.locator('#inputs-bar-lg.good').waitFor();
-    if (!/Netflix/.test(await page.locator('#inputs-bar-note').textContent())) fail('another key that opens the input bar is not named');
+    // Editing an HDMI input's name directly on its card.
+    const nameIn = page.locator('#inputs-list [data-dev-name="HDMI_1"]');
+    await nameIn.fill('Living Room');
+    await nameIn.press('Enter');
+    await page.waitForFunction(() => {
+      const inp = document.querySelector('#inputs-list [data-dev-name="HDMI_1"]');
+      const port = inp && inp.parentElement && inp.parentElement.querySelector('.inp-port');
+      return inp && inp.value === 'Living Room' && inp.getAttribute('data-cur') === 'Living Room' && port && port.textContent === 'HDMI 1';
+    });
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ deviceNames: { HDMI_1: 'Living Room' } })) fail('renaming an input did not save deviceNames');
+    // The Input key: LG's list or the bar, chosen here.
+    await page.locator('#inputs-bar-lg.on').waitFor();
     await page.locator('#inputs-bar-ours').click();
-    await page.locator('#inputs-bar-ours.good').waitFor();
+    await page.locator('#inputs-bar-ours.on').waitFor();
     if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ key: 'input', action: 'open', id: 'com.tvweb.inputbar' })) fail('choosing the input bar did not set the Input key');
     await page.locator('#inputs-bar-lg').click();
-    await page.locator('#inputs-bar-lg.good').waitFor();
+    await page.locator('#inputs-bar-lg.on').waitFor();
     if (writes[writes.length - 1].action !== 'lg') fail('choosing LG\'s list did not put the Input key back');
-    await page.locator('#inputs-nosignal-btn').click();
-    await page.locator('#inputs-nosignal-btn.good').waitFor();
-    if (writes[writes.length - 1].action !== 'plainNoSignal' || writes[writes.length - 1].value !== true) fail('the No Signal switch did not send it');
-    await page.locator('#inputs-grp-bar button', { hasText: 'Remote keys' }).click();
-    if (await page.evaluate(() => activeTab) !== 'remote') fail('the input bar\'s button did not open Remote');
+    await page.locator('#inputs-bar-transparent').click();
+    await page.locator('#inputs-bar-transparent.good').waitFor();
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ inputBarTransparent: true })) fail('the Transparent tiles switch did not save inputBarTransparent');
+    await page.locator('#ns-list [data-ns="lg"].on').waitFor();
+    if (await page.locator('#ns-list .ss-card img.ss-preview').count() < 3) fail('the No Signal cards have no pictures');
+    if (await page.locator('#ns-hero-title').textContent() !== 'LG\u2019s screen') fail('the No Signal stage does not show the screen in use');
+    await page.locator('#ns-list [data-ns="plain"]').click();
+    await page.locator('#ns-list [data-ns="plain"].on').waitFor();
+    if (writes[writes.length - 1].action !== 'plainNoSignal' || writes[writes.length - 1].value !== 'plain') fail('the No Signal card did not send plain');
+    await page.locator('#ns-list [data-ns="icon"]').click();
+    await page.locator('#ns-list [data-ns="icon"].on').waitFor();
+    if (writes[writes.length - 1].action !== 'plainNoSignal' || writes[writes.length - 1].value !== 'icon') fail('the No Signal icon card did not send icon');
+    await page.locator('#tab-btn-remote').click();
+    if (await page.evaluate(() => activeTab) !== 'remote') fail('the Remote tab button did not open Remote');
     if (!await page.locator('#remotepane #disc-remotekeys').isVisible()) fail('Remote keys are not on the Remote tab');
     if (await page.locator('#appspane #disc-remotekeys, #sspane [id*="nosignal"]').count()) fail('remote keys or No Signal remain on their old tabs');
-    // A TV with no keys to set: no Remote tab, and no input bar on Inputs.
+    hasKeys = false;
+    hasQuickAccess = true;
+    const readsBefore = appReads;
+    await page.goto(base + '/?tab=control');
+    await page.locator('#tab-btn-remote').waitFor({ state: 'visible' });
+    if (appReads !== readsBefore) fail('Quick Access visibility fetched the Apps catalogue');
+    hasQuickAccess = false;
+    // A TV with no keys to set: no Remote tab, no input bar on Inputs, and no Your inputs while LG Home is active.
     hasKeys = false;
     await page.goto(base + '/?tab=inputs');
-    await page.locator('#inputs-list .prot-row').first().waitFor();
+    await page.locator('#ns-list [data-ns="icon"].on').waitFor();
     await page.locator('#tab-btn-remote').waitFor({ state: 'hidden' });
     if (await page.locator('#inputs-grp-bar').isVisible()) fail('the input bar is offered with no keys to open it');
+    if (await page.locator('#inputs-grp-list').isVisible()) fail('Your inputs is shown with neither the input bar nor a Glasshouse launcher active');
+  } catch (e) {
+    fail(e.message);
+  } finally {
+    await page.close();
+  }
+}
+
+/*
+ * The keyboard's F-keys: a folded section at the end of Remote keys, open when
+ * one is set and shut when none is, counting its own changes while Remote keys
+ * counts the remote's, and left out where the server offers no F-keys.
+ */
+async function visitKeyboardKeys(browser, base, problems) {
+  const page = await browser.newPage();
+  const fail = message => problems.push('Keyboard keys: ' + message);
+  page.on('pageerror', error => fail(error.message));
+  let fKeys = true;
+  let kbdChanged = true;
+  let remoteChanged = false;
+  const keysNow = () => {
+    const out = [];
+    if (fKeys) {
+      for (let i = 1; i <= 12; i++) {
+        const changed = i === 1 && kbdChanged;
+        out.push({ key: 'kbdF' + i, title: 'F' + i, action: changed ? 'open' : 'lg',
+          id: changed ? 'netflix' : '', opens: changed ? 'Netflix' : '' });
+      }
+    }
+    out.push({ key: 'netflix', title: 'Netflix', action: remoteChanged ? 'open' : 'lg',
+      id: remoteChanged ? 'youtube.leanback.v4' : '', opens: remoteChanged ? 'YouTube' : '' });
+    return out;
+  };
+  const answer = () => ({ ok: true, supported: true, writable: true, keys: keysNow(),
+    choices: [{ id: 'netflix', kind: 'app', title: 'Netflix' }, { id: 'youtube.leanback.v4', kind: 'app', title: 'YouTube' }] });
+  const text = sel => page.locator(sel).first().textContent().then(t => (t || '').trim());
+  const sectionOpen = () => page.locator('#apps-rk-fkeys').evaluate(el => el.open);
+  const load = async () => {
+    await page.goto(base + '/?tab=remote');
+    await page.locator('#apps-rk-list .rk-key').first().waitFor({ state: 'attached' });
+  };
+  try {
+    await page.route('**/api/remote/available', route => route.fulfill({ json: { ok: true, available: true } }));
+    await page.route('**/api/apps', async route => {
+      // The page may close with this still on its way.
+      try {
+        const apps = await (await route.fetch()).json();
+        apps.writable = true;
+        apps.quickAccess = null;
+        apps.remoteKeys = answer();
+        await route.fulfill({ json: apps });
+      } catch (e) { /* closed */ }
+    });
+    await page.route('**/api/remotekeys', route => route.fulfill({ json: answer() }));
+
+    // An F-key set: the section is open, holds the twelve keys and is not counted in Remote keys.
+    await load();
+    if (await page.locator('#tab-btn-keyboard').count()) fail('a Keyboard tab is still offered');
+    if (await page.locator('#apps-rk-fkeys .rk-key').count() !== 12) fail('the section does not hold twelve keys');
+    if (await page.locator('#apps-rk-fkeys .rk-key[data-key="netflix"]').count()) fail('the section holds a remote key');
+    if (!await sectionOpen()) fail('the section is shut while an F-key is set');
+    if (await text('#apps-rk-fkeys summary') !== 'Keyboard keys (F1 to F12)') fail('the section summary has extra status text');
+    if (await text('#apps-rk-summary') !== 'Default') fail('Remote keys counts a keyboard key');
+
+    // A remote key set and no F-key: the section is shut, and each counts its own.
+    kbdChanged = false;
+    remoteChanged = true;
+    await load();
+    if (await sectionOpen()) fail('the section is open while no F-key is set');
+    if (await text('#apps-rk-fkeys summary') !== 'Keyboard keys (F1 to F12)') fail('the section summary has extra status text');
+    if (await text('#apps-rk-summary') !== '1 changed') fail('Remote keys does not count the changed remote key');
+
+    // Where the server offers no F-keys there is no section.
+    fKeys = false;
+    await load();
+    if (await page.locator('#apps-rk-fkeys').count()) fail('the section is shown where the server offers no F-keys');
+  } catch (e) {
+    fail(e.message);
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await page.close();
+  }
+}
+
+/*
+ * Brightness key settings: a section of its own on the Remote tab, there only
+ * while a key is set to Brightness up or down. Brightness step and Level bar
+ * style are its rows, the style offering LG's bar, a horizontal one, a vertical
+ * one or no
+ * bar, and left out where the bar cannot be shown (webOS 11).
+ */
+async function visitBrightnessKeySettings(browser, base, problems) {
+  const page = await browser.newPage();
+  const fail = message => problems.push('Brightness key settings: ' + message);
+  page.on('pageerror', error => fail(error.message));
+  const state = { brightnessKey: false, bar: true, style: 'lg', step: 10 };
+  const writes = [];
+  const keysNow = () => [
+    { key: 'red', title: 'Red', action: state.brightnessKey ? 'open' : 'lg', id: state.brightnessKey ? 'action:brightnessUp' : '', opens: state.brightnessKey ? 'Brightness up' : '' },
+    { key: 'green', title: 'Green', action: 'lg' }
+  ];
+  const choicesNow = () => [
+    { id: 'action:brightnessUp', title: 'Brightness up', kind: 'action' }
+  ];
+  const remoteKeysPayload = () => ({
+    ok: true, supported: true, keys: keysNow(), choices: choicesNow(),
+    brightnessStep: state.step, brightnessBar: state.bar, brightnessBarStyle: state.style
+  });
+  try {
+    await page.route('**/api/remote/available', route => route.fulfill({ json: { ok: true, available: true } }));
+    await page.route('**/api/apps', async route => {
+      // The page may close with this still on its way.
+      try {
+        const apps = await (await route.fetch()).json();
+        apps.writable = true;
+        apps.quickAccess = null;
+        apps.remoteKeys = remoteKeysPayload();
+        await route.fulfill({ json: apps });
+      } catch (e) { /* closed */ }
+    });
+    await page.route('**/api/remotekeys', async route => {
+      if (route.request().method() !== 'POST') return route.fulfill({ json: remoteKeysPayload() });
+      const set = route.request().postDataJSON();
+      writes.push(set);
+      if (set.key === 'red') state.brightnessKey = set.action === 'open' && set.id === 'action:brightnessUp';
+      if (set.brightnessBarStyle !== undefined) state.style = set.brightnessBarStyle;
+      if (set.brightnessStep !== undefined) state.step = set.brightnessStep;
+      await route.fulfill({ json: { ok: true } });
+    });
+    const open = async () => {
+      await page.goto(base + '/?tab=remote');
+      await page.locator('#apps-rk-list .rk-key').first().waitFor();
+    };
+    const heading = page.locator('#apps-rk-list .rk-grp', { hasText: 'Brightness key settings' });
+    const stepSel = page.locator('#apps-rk-step');
+    const styleSel = page.locator('#apps-rk-bar-style');
+
+    // No key set to Brightness: no section, and none of its rows.
+    await open();
+    if (await heading.count() || await stepSel.count() || await styleSel.count()) fail('the section shows with no key set to Brightness');
+
+    // Setting a key updates the tile and reveals the section without a reload.
+    await page.locator('#apps-rk-list .rk-key[data-key="red"]').click();
+    await page.locator('#apps-rk-list .rk-pick [data-value="action:brightnessUp"]').click();
+    await heading.waitFor();
+    if (!await page.locator('#apps-rk-list .rk-key[data-key="red"] .rk-does', { hasText: 'Brightness up' }).isVisible()) {
+      fail('setting a key did not refresh its tile without a reload');
+    }
+
+    // A deferred redraw while another key's picker is open flushes when the picker closes.
+    await page.locator('#apps-rk-list .rk-key[data-key="green"]').click();
+    await page.locator('#apps-rk-list .rk-pick .rk-opt').first().focus();
+    await page.evaluate(() => {
+      const g = appsData.remoteKeys.keys.find(k => k.key === 'green');
+      g.action = 'nothing';
+      renderRemoteKeys(appsData);
+    });
+    await page.locator('#apps-rk-list .rk-pick .rk-close').click();
+    if (!await page.locator('#apps-rk-list .rk-key[data-key="green"] .rk-does', { hasText: 'Does nothing' }).isVisible()) {
+      fail('closing the picker did not flush a deferred tile redraw');
+    }
+
+    // A key set to it: on desktop width, step and style sit side by side under the heading.
+    await open();
+    await heading.waitFor();
+    if (!await stepSel.isVisible() || !await styleSel.isVisible()) fail('the step or the style row is missing from the section');
+    const [hy, sy, by] = await Promise.all([heading.boundingBox(), stepSel.boundingBox(), styleSel.boundingBox()]);
+    if (!(hy.y < sy.y && Math.abs(sy.y - by.y) < 10 && sy.x < by.x)) fail('step and style are not side by side under the heading on desktop');
+    if (await page.locator('#apps-rk-list .rk-key').last().boundingBox().then(b => b.y) > hy.y) fail('the section is above the keys');
+    const options = await styleSel.locator('option').evaluateAll(o => o.map(x => x.value));
+    if (JSON.stringify(options) !== JSON.stringify(['lg', 'horizontal', 'vertical', 'none'])) fail('the style offers ' + options + ', not lg, horizontal, vertical and none');
+    if (await styleSel.inputValue() !== 'lg') fail('the style does not start on the LG-style bar');
+
+    // Each choice is saved and comes back as chosen.
+    await styleSel.selectOption('none');
+    await page.waitForFunction(() => document.querySelector('#apps-rk-bar-style') && document.querySelector('#apps-rk-bar-style').value === 'none');
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ brightnessBarStyle: 'none' })) fail('choosing No bar did not save it');
+    await styleSel.selectOption('horizontal');
+    await page.waitForFunction(() => document.querySelector('#apps-rk-bar-style').value === 'horizontal');
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ brightnessBarStyle: 'horizontal' })) fail('choosing the horizontal bar did not save it');
+    await styleSel.selectOption('vertical');
+    await page.waitForFunction(() => document.querySelector('#apps-rk-bar-style').value === 'vertical');
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ brightnessBarStyle: 'vertical' })) fail('choosing the vertical bar did not save it');
+    await stepSel.selectOption('15');
+    await page.waitForFunction(() => document.querySelector('#apps-rk-step').value === '15');
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ brightnessStep: 15 })) fail('choosing a step did not save it');
+
+    // Where the bar cannot be shown, the step is left in the section alone.
+    state.bar = false;
+    await open();
+    await heading.waitFor();
+    if (!await stepSel.isVisible()) fail('the step is missing where the bar cannot be shown');
+    if (await styleSel.count()) fail('the style is offered where the bar cannot be shown');
+
+    // At phone width the rows stack and stay inside the page.
+    state.bar = true;
+    await page.setViewportSize({ width: 390, height: 800 });
+    await open();
+    await heading.waitFor();
+    if (!await styleSel.isVisible()) fail('the style row is not visible at phone width');
+    const [syMob, byMob] = await Promise.all([stepSel.boundingBox(), styleSel.boundingBox()]);
+    if (!(syMob.y < byMob.y)) fail('step and style did not stack vertically at phone width');
+    if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) fail('the section makes the page scroll sideways at phone width');
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // The key put back as LG has it: the section goes.
+    state.brightnessKey = false;
+    await open();
+    if (await heading.count() || await stepSel.count() || await styleSel.count()) fail('the section stays with no key set to Brightness');
+  } catch (e) {
+    fail(e.message);
+  } finally {
+    await page.close();
+  }
+}
+
+async function visitRemoteFolding(browser, base, problems) {
+  const page = await browser.newPage();
+  const fail = message => problems.push('Remote folding: ' + message);
+  page.on('pageerror', error => fail(error.message));
+  const state = { mode: 'auto', known: true };
+  const writes = [];
+  const mr25 = { id: 'MR25GA', title: 'Magic Remote MR25GA', image: 'generic.png', numberKeys: false };
+  const payload = () => {
+    // Dead on the remote in use whenever it is known, folding (auto) or not (all); only
+    // the toggle's own state (folding) decides whether the page hides it or sets it apart.
+    const markedOff = state.known;
+    const folding = state.known && state.mode === 'auto';
+    return {
+      ok: true,
+      supported: true,
+      keys: [
+        { key: 'netflix', title: 'Netflix', action: 'lg' },
+        { key: 'red', title: 'Red', action: 'lg', offRemote: markedOff }
+      ],
+      choices: [],
+      brightnessStep: 10,
+      brightnessBar: false,
+      brightnessBarStyle: 'lg',
+      remotes: state.known ? {
+        mode: state.mode,
+        canFold: true,
+        folding: folding,
+        why: '',
+        selected: state.mode === 'auto' ? [mr25] : [],
+        unknown: 0,
+        detected: [{ name: 'LGE MR25GA', id: 'MR25GA', title: 'Magic Remote MR25GA', image: 'generic.png', current: true }]
+      } : {
+        mode: state.mode,
+        canFold: false,
+        folding: false,
+        why: state.mode === 'auto' ? 'unknown' : '',
+        selected: [],
+        unknown: state.mode === 'auto' ? 1 : 0,
+        detected: [{ name: 'LGE MR22GN', id: null, title: 'LGE MR22GN', image: 'generic.png', current: true }]
+      }
+    };
+  };
+  try {
+    await page.route('**/api/remote/available', route => route.fulfill({ json: { ok: true, available: true } }));
+    await page.route('**/api/apps', async route => {
+      try {
+        const apps = await (await route.fetch()).json();
+        apps.writable = true;
+        apps.quickAccess = { ok: true, supported: true, keys: [{ key: 1, title: 'Netflix', id: 'netflix' }] };
+        apps.remoteKeys = payload();
+        await route.fulfill({ json: apps });
+      } catch (e) { /* closed */ }
+    });
+    await page.route('**/api/remotekeys', async route => {
+      if (route.request().method() !== 'POST') return route.fulfill({ json: payload() });
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      if (body && body.remotes && body.remotes.mode) state.mode = body.remotes.mode;
+      await route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(base + '/?tab=remote');
+    const filter = page.locator('#apps-remote-filter');
+    const toggle = page.locator('#btn_remote_only');
+    await filter.waitFor();
+    if (!await toggle.evaluate(el => el.classList.contains('good')) || (await toggle.textContent()).trim() !== 'On') {
+      fail('toggle did not render as active On pill');
+    }
+    if (!/Detected: Magic Remote MR25GA/.test(await page.locator('#apps-remote-detected').textContent())) {
+      fail('detected remote name was not shown under the switch');
+    }
+    const otherGroup = page.locator('#apps-rk-list .rk-more summary', { hasText: 'Buttons on other remotes (1)' });
+    const redKey = page.locator('#apps-rk-list .rk-key[data-key="red"]');
+    // Dead on the remote in use while folding: left off the page entirely, not shown folded.
+    if (await otherGroup.count()) fail('Buttons on other remotes was shown while folding');
+    if (await redKey.count()) fail('a key dead on the remote in use was shown while folding');
+    await toggle.click();
+    await page.waitForFunction(() => document.getElementById('btn_remote_only').classList.contains('idle'));
+    if (JSON.stringify(writes[writes.length - 1]) !== JSON.stringify({ remotes: { mode: 'all' } })) {
+      fail('clicking toggle did not save mode all');
+    }
+    if (!await filter.isVisible()) fail('folding switch disappeared when turned off');
+    if (!/Magic Remote MR25GA/.test(await page.locator('#apps-remote-detected').textContent())) {
+      fail('detected remote name disappeared when folding was turned off');
+    }
+    await otherGroup.waitFor();
+    await otherGroup.click();
+    if (!await redKey.isVisible()) fail('Red key did not show under Buttons on other remotes with folding off');
+
+    state.mode = 'auto';
+    state.known = false;
+    await page.goto(base + '/?tab=remote');
+    await page.locator('#apps-rk-list .rk-key[data-key="netflix"]').waitFor();
+    if (await filter.isVisible()) fail('folding switch was shown for an unlisted remote');
+    if (await otherGroup.count()) fail('Buttons on other remotes was shown for an unlisted remote');
+    if (!await page.locator('#apps-rk-list .rk-key[data-key="red"]').isVisible()) fail('Red key was not shown for an unlisted remote');
   } catch (e) {
     fail(e.message);
   } finally {
@@ -3337,7 +5231,11 @@ async function visitSaverEntitySlots(browser, base, problems) {
       } catch (e) { /* closed */ }
     });
     await page.route('**/api/ha/entities', route => route.fulfill({ json: { ok: true, configured: true,
-      entities: [{ id: 'sensor.living_room', name: 'Living room' }, { id: 'sensor.office', name: 'Office' }] } }));
+      entities: [
+        { id: 'sensor.living_room', name: 'Living room', unit: '°C' },
+        { id: 'sensor.office', name: 'Office', unit: '°C' },
+        { id: 'weather.home', name: 'Forecast Home', unit: '' }
+      ] } }));
     await page.route('**/api/control', async route => {
       const command = route.request().postDataJSON();
       if (command.action === 'screensaverEntities') {
@@ -3350,6 +5248,9 @@ async function visitSaverEntitySlots(browser, base, problems) {
       await route.fulfill({ json: { ok: true } });
     });
     await page.goto(base + '/?tab=screensaver');
+    // The slots are in the screen saver's dialog, opened from the tab.
+    await page.locator('#ss-ha-open').click();
+    await page.locator('#ha-modal:not([hidden])').waitFor();
     const first = page.locator('#ss-ent-sensor_1');
     await first.waitFor();
     // Typed and confirmed with Enter: the field keeps focus through the save.
@@ -3370,6 +5271,20 @@ async function visitSaverEntitySlots(browser, base, problems) {
     const typed = await page.evaluate(id => document.getElementById(id) && document.getElementById(id).value, focused);
     if (slots.sensor_1.label !== 'Lounge') fail('the label was not saved');
     if (focused && focused.indexOf('ss-ent-') === 0 && !/xyz$/.test(typed || '')) fail('what was typed in the next field was lost: ' + typed);
+
+    // Open the reusable entity picker, filter by type, and ensure Escape closes only the picker.
+    await page.locator('button[onclick*="ssHaToggle"][onclick*="sensor_1"]').click();
+    const list1 = page.locator('#ss-ha-list-sensor_1:not([hidden])');
+    await list1.waitFor({ timeout: 3000 });
+    await list1.locator('.ha-pk-chip', { hasText: 'Weather' }).click();
+    const weatherOpt = list1.locator('.ha-pk-opt[data-entity="weather.home"]');
+    await weatherOpt.waitFor({ timeout: 3000 });
+    if (await list1.locator('.ha-pk-opt[data-entity="sensor.living_room"]').count() !== 0) {
+      fail('domain filter chip did not filter out sensor entities');
+    }
+    await list1.locator('.ha-pk-search').press('Escape');
+    if (!(await page.locator('#ss-ha-list-sensor_1').isHidden())) fail('Escape did not close the open entity picker');
+    if (await page.locator('#ha-modal').isHidden()) fail('Escape closed the parent modal instead of only the entity picker');
   } catch (e) {
     fail(e.message);
   } finally {
@@ -3663,15 +5578,307 @@ async function visitTvHuesync(browser, base, problems) {
   } finally { await page.unrouteAll({ behavior: 'wait' }); await page.close(); }
 }
 
+async function visitAdblockCards(browser, base, problems) {
+  const page = await browser.newPage();
+  const fail = message => problems.push('adblock cards: ' + message);
+  page.on('pageerror', error => fail(error.message));
+  let mode = 'ads';
+  const writes = [];
+  let acceptDialog = false;
+  page.on('dialog', d => acceptDialog ? d.accept() : d.dismiss());
+  try {
+    await page.route('**/api/privacy', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.adblock = { enabled: mode !== 'off', mode, custom: null };
+      await route.fulfill({ json: data });
+    });
+    await page.route('**/api/control', async route => {
+      const cmd = route.request().postDataJSON();
+      if (cmd.action === 'setAdBlock') { writes.push(cmd.value); mode = cmd.value; }
+      await route.fulfill({ json: { ok: true } });
+    });
+    await page.goto(base + '/?tab=privacy');
+    await page.locator('#pv-adv > summary').click();
+    await page.waitForSelector('#ab-cards #ab-ads.hm-card.on');
+    if (await page.locator('#ab-cards button.hm-card').count() !== 3) fail('expected 3 tier cards');
+    if (await page.locator('#ab-ads .ab-lrow').count() !== 3) fail('expected 3 ledger rows per card');
+    await page.locator('#ab-off').click();
+    await page.waitForFunction(() => document.getElementById('ab-off').classList.contains('on'));
+    acceptDialog = true;
+    await page.locator('#ab-full').click();
+    await page.waitForFunction(() => {
+      const el = document.getElementById('ab-full');
+      return el.classList.contains('on') && el.classList.contains('ab-warn');
+    });
+    await page.locator('#ab-ads').click();
+    await page.waitForFunction(() => !document.getElementById('adblock-reconnect').hidden);
+    if (JSON.stringify(writes) !== JSON.stringify(['off', 'full', 'ads'])) fail('unexpected tier writes: ' + JSON.stringify(writes));
+  } finally { await page.unrouteAll({ behavior: 'wait' }); await page.close(); }
+}
+
+/*
+ * The remote's Motion mode, offered by the Android app's bridge alone: not
+ * in a browser, nor where the phone has no gyroscope. Holding the pad reads
+ * the turning each frame and moves the cursor against it (turned left, it
+ * goes left), letting go stops reading, and a tap clicks.
+ */
+async function visitRemoteMotion(browser, base, problems) {
+  const fail = what => problems.push('Remote motion: ' + what);
+  const open = async bridge => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.on('pageerror', e => fail(e.message));
+    await page.addInitScript(bridge => {
+      if (!bridge) return;
+      window.__motion = { reads: [], started: 0, stopped: 0 };
+      window.GlasshouseApp = {
+        remoteState() {},
+        motionAvailable: () => bridge.available,
+        motionStart() { window.__motion.started++; },
+        motionStop() { window.__motion.stopped++; },
+        motionRead: () => window.__motion.reads.shift() || '0,0'
+      };
+    }, bridge);
+    await page.goto(base + '/?view=remote');
+    await page.waitForFunction(() => !document.getElementById('tab-control').hidden);
+    // The pointer as a TV with LG's network input has it.
+    await page.evaluate(() => applyPointerSettings({ enabled: true, transport: 'http' }));
+    await page.waitForFunction(() => !document.getElementById('rp-mode-touch').hidden);
+    return page;
+  };
+  const offered = page => page.evaluate(() => !document.getElementById('rp-mode-motion').hidden);
+  for (const [label, bridge] of [['in a browser', null], ['without a gyroscope', { available: false }]]) {
+    const page = await open(bridge);
+    try {
+      if (await offered(page)) fail('offered ' + label);
+    } finally { await page.close(); }
+  }
+  const page = await open({ available: true });
+  try {
+    if (!await offered(page)) { fail('not offered in the app'); return; }
+    await page.locator('#remote-modes [data-mode="motion"]').click();
+    if (!await page.locator('#motion-pad').isVisible() || await page.locator('#pointer-pad').isVisible()) fail('Motion does not show its own pad');
+    const held = await page.evaluate(async () => {
+      const sent = [], moves = [];
+      window.sendPointer = body => sent.push(body);
+      window.queuePointerMove = (dx, dy) => moves.push([dx, dy]);
+      const el = document.getElementById('motion-pad');
+      const fire = type => el.dispatchEvent(new PointerEvent(type, { pointerId: 1, pointerType: 'touch', isPrimary: true,
+        button: 0, buttons: type === 'pointerup' ? 0 : 1, bubbles: true, cancelable: true }));
+      const frames = n => new Promise(r => { const step = () => (--n ? requestAnimationFrame(step) : r()); requestAnimationFrame(step); });
+      fire('pointerdown'); fire('pointerup');
+      const clicks = sent.filter(b => b.click).length;
+      // 0.05 rad left a frame, for ten frames: about 3 rad/s, a flick.
+      window.__motion.reads = Array(10).fill('0.05,0');
+      fire('pointerdown');
+      await frames(14);
+      fire('pointerup');
+      const reads = window.__motion.reads.length;
+      return { clicks, reads, dx: moves.reduce((n, m) => n + m[0], 0), dy: moves.reduce((n, m) => n + m[1], 0),
+        clicked: sent.filter(b => b.click).length - clicks, started: window.__motion.started, stopped: window.__motion.stopped };
+    });
+    if (held.clicks !== 1) fail('a tap on the pad sent ' + held.clicks + ' clicks');
+    if (held.reads) fail(held.reads + ' readings were left unread while held');
+    if (held.dx > -300 || held.dy !== 0) fail('half a radian to the left moved the cursor ' + held.dx + ',' + held.dy);
+    if (held.clicked) fail('turning while held clicked');
+    if (held.started !== 2 || held.stopped !== 2) fail('the sensor started ' + held.started + ' and stopped ' + held.stopped + ' times for two holds');
+  } finally { await page.close(); }
+}
+
+/*
+ * The remote on its own (?view=remote, #1586): on a phone and in a wide
+ * window, only playback, volume, the D-pad, the pointer where its
+ * switch is on (Server, Advanced), the keyboard and the way back, in one column,
+ * the D-pad and keyboard open, and the full dashboard's remembered tab left
+ * alone; in the header's modal (embed=1), no masthead and no way back. The
+ * header's Remote opens the modal over any tab with the page faded, Esc and
+ * Back close it and empty its frame, and ?open= opens the keyboard.
+ */
+async function visitRemoteView(browser, base, problems) {
+  const fail = what => problems.push('Remote view: ' + what);
+  const shown = page => page.evaluate(() => {
+    const vis = el => !!el && el.getBoundingClientRect().height > 0 && getComputedStyle(el).display !== 'none';
+    return {
+      cls: document.documentElement.classList.contains('remote-view'),
+      // As they appear, top to bottom: the remote orders them with CSS.
+      sets: Array.from(document.querySelector('#tab-control .col-controls').children).filter(vis)
+        .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map(el => el.id || el.className),
+      vol: [document.getElementById('vol').textContent, document.getElementById('rp-vol').textContent],
+      nav: vis(document.getElementById('sidenav')) || vis(document.querySelector('.nav-bar')),
+      header: vis(document.querySelector('header')), button: vis(document.getElementById('hdr-remote')),
+      cols: document.querySelectorAll('#tab-control .lcols').length,
+      pointer: !document.getElementById('disc-pointer').hidden,
+      tab: localStorage.getItem('tab'), shownPanels: Array.from(document.querySelectorAll('#panels > section')).filter(s => !s.hidden).map(s => s.id)
+    };
+  });
+  for (const [label, path, viewport] of [['390', '/?view=remote', { width: 390, height: 844 }], ['1400', '/?view=remote', { width: 1400, height: 900 }],
+                                         ['embed', '/?view=remote&embed=1', { width: 440, height: 880 }]]) {
+    const page = await browser.newPage({ viewport });
+    page.on('pageerror', e => fail(label + ': ' + e.message));
+    try {
+      await page.addInitScript(() => { try { if (!localStorage.getItem('tab')) localStorage.setItem('tab', 'apps'); } catch (e) {} });
+      await page.goto(base + path);
+      await page.waitForFunction(() => !document.getElementById('tab-control').hidden);
+      await page.waitForTimeout(300);
+      const s = await shown(page);
+      const embed = label === 'embed';
+      const want = ['remote-pad', 'remote-modes'].concat(embed ? [] : ['remote-full']);
+      if (!s.cls) fail(label + ': no remote-view class');
+      if (JSON.stringify(s.sets) !== JSON.stringify(want)) fail(label + ': shows ' + JSON.stringify(s.sets) + ', not ' + JSON.stringify(want));
+      if (s.nav) fail(label + ': the tabs are shown');
+      if (s.header === embed) fail(label + ': masthead shown ' + s.header);
+      if (s.button) fail(label + ': the header\'s Remote shows in the remote');
+      if (s.cols) fail(label + ': in columns');
+      if (s.vol[0] !== s.vol[1]) fail(label + ': the pad\'s volume says ' + s.vol[1] + ', the Control tab\'s ' + s.vol[0]);
+      if (label === '390') {
+        // Input: the sources in place of the buttons; Keyboard: the keyboard box; back to the buttons.
+        await page.locator('#rp-input').click();
+        const inputs = await shown(page);
+        if (JSON.stringify(inputs.sets.slice(0, 2)) !== JSON.stringify(['remote-pad', 'control-source'])) fail('Input shows ' + JSON.stringify(inputs.sets));
+        if (await page.locator('.rp-body').isVisible()) fail('Input left the buttons showing');
+        await page.locator('#remote-modes [data-mode="keys"]').click();
+        const keys = await shown(page);
+        if (keys.sets.indexOf('disc-keyboard') === -1 || keys.sets.indexOf('control-source') !== -1) fail('Keyboard shows ' + JSON.stringify(keys.sets));
+        await page.locator('#remote-modes [data-mode="buttons"]').click();
+        if (!(await page.locator('.rp-ring').isVisible())) fail('Buttons left the D-pad hidden');
+        if (await page.evaluate(() => localStorage.getItem('remoteMode')) !== 'buttons') fail('the mode is not kept');
+        // In standby: Power on, everything else put aside, a line saying why; back on, as it was.
+        const asleep = async on => page.evaluate(on => {
+          const st = document.getElementById('state');
+          st.classList.toggle('standby', on);
+          st.classList.toggle('on', !on);
+          return new Promise(r => setTimeout(() => r({
+            label: document.getElementById('rp-screen-label').textContent,
+            screen: document.getElementById('rp-screen').disabled,
+            others: Array.from(document.querySelectorAll('#remote-pad button')).filter(b => b.id !== 'rp-screen' && !b.disabled).length,
+            note: getComputedStyle(document.querySelector('.rp-asleep')).display !== 'none'
+          }), 50));
+        }, on);
+        const off = await asleep(true);
+        if (off.label !== 'Power on' || off.screen || off.others || !off.note) fail('in standby: ' + JSON.stringify(off));
+        const back = await asleep(false);
+        if (back.label !== 'Screen off' || back.others === 0 || back.note) fail('out of standby: ' + JSON.stringify(back));
+        // The touchpad with fingers: a tap clicks, a drag moves further than a mouse would, two fingers scroll.
+        const pad = await page.evaluate(() => {
+          const sent = [], moves = [];
+          window.sendPointer = body => sent.push(body);
+          window.queuePointerMove = (dx, dy) => moves.push([dx, dy]);
+          const el = document.getElementById('pointer-pad');
+          const fire = (type, id, x, y) => el.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', isPrimary: id === 1,
+            clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1, bubbles: true, cancelable: true }));
+          fire('pointerdown', 1, 100, 100); fire('pointerup', 1, 100, 100);
+          const clicks = sent.filter(b => b.click).length;
+          fire('pointerdown', 1, 100, 100);
+          for (let i = 1; i <= 10; i++) fire('pointermove', 1, 100 + i * 10, 100);
+          fire('pointerup', 1, 200, 100);
+          const moved = moves.reduce((n, m) => n + m[0], 0);
+          sent.length = 0;
+          fire('pointerdown', 1, 100, 200); fire('pointerdown', 2, 160, 200);
+          for (let i = 1; i <= 6; i++) { fire('pointermove', 1, 100, 200 - i * 10); fire('pointermove', 2, 160, 200 - i * 10); }
+          fire('pointerup', 1, 100, 140); fire('pointerup', 2, 160, 140);
+          const scrolled = sent.filter(b => b.scroll).reduce((n, b) => n + b.scroll.dy, 0);
+          return { clicks, moved, scrolled, clicked: sent.filter(b => b.click).length };
+        });
+        if (pad.clicks !== 1) fail('a tap on the touchpad sent ' + pad.clicks + ' clicks');
+        if (pad.moved <= 150) fail('a 100 px finger drag moved the cursor only ' + pad.moved + ' px');
+        if (pad.scrolled < 2 || pad.clicked) fail('two fingers up 60 px scrolled ' + pad.scrolled + ' and clicked ' + pad.clicked);
+      }
+      if (s.tab !== 'apps') fail(label + ': the remembered tab became ' + s.tab);
+      if (JSON.stringify(s.shownPanels) !== JSON.stringify(['tab-control'])) fail(label + ': panels shown ' + JSON.stringify(s.shownPanels));
+    } finally {
+      await page.close();
+    }
+  }
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  page.on('pageerror', e => fail('dashboard: ' + e.message));
+  try {
+    // The Android app's bridge, told while the remote shows.
+    await page.addInitScript(() => { window.__app = []; window.GlasshouseApp = { remoteState: v => window.__app.push(v) }; });
+    await page.goto(base + '/?tab=metrics');
+    await page.waitForFunction(() => !document.getElementById('tab-metrics').hidden);
+    if (await page.locator('#remote-full').isVisible()) fail('the remote\'s way back shows on the full dashboard');
+    const modalState = () => page.evaluate(() => {
+      const m = document.getElementById('remote-modal'), f = document.getElementById('remote-frame');
+      let src = '';
+      try { src = f ? f.contentWindow.location.href : 'none'; } catch (e) { src = 'unreadable'; }
+      return { hidden: m.hidden, shown: m.classList.contains('shown'), src };
+    });
+    for (const how of ['Escape', 'back']) {
+      await page.locator('#hdr-remote').click();
+      await page.waitForFunction(() => document.getElementById('remote-modal').classList.contains('shown'));
+      await page.waitForFunction(() => /view=remote/.test(document.getElementById('remote-frame').contentWindow.location.href));
+      const open = await modalState();
+      if (!/\?view=remote&embed=1$/.test(open.src)) fail('the modal\'s frame opens ' + JSON.stringify(open.src));
+      await page.waitForFunction(() => {
+        const f = document.getElementById('remote-frame'), d = f && f.contentDocument;
+        return d && f.classList.contains('loaded') && d.documentElement.classList.contains('remote-embed') && !d.getElementById('tab-control').hidden;
+      }, null, { timeout: 8000 }).catch(() => fail('the remote did not load in the modal'));
+      if (how === 'Escape') {
+        await page.evaluate(() => document.getElementById('hdr-remote').focus());
+        await page.keyboard.press('Escape');
+      } else {
+        // The phone's or the browser's Back: one step through the history.
+        await page.evaluate(() => history.back());
+      }
+      await page.waitForFunction(() => document.getElementById('remote-modal').hidden, null, { timeout: 3000 }).catch(() => {});
+      const shut = await modalState();
+      if (!shut.hidden || shut.src !== 'none') fail(how + ' left the modal ' + JSON.stringify(shut));
+      if (!(await page.evaluate(() => !document.getElementById('tab-metrics').hidden))) fail(how + ' left the Metrics tab');
+    }
+    const told = await page.evaluate(() => window.__app.join(','));
+    if (told !== 'true,false,true,false') fail('the app was told ' + JSON.stringify(told));
+    await page.goto(base + '/?open=keyboard');
+    await page.waitForFunction(() => !document.getElementById('tab-control').hidden);
+    if (!(await page.evaluate(() => document.getElementById('disc-keyboard').open))) fail('?open=keyboard left the keyboard shut');
+  } finally {
+    await page.close();
+  }
+}
+
+/*
+ * The Android app's menu button, along the foot of the screen, stays in reach
+ * while the remote's modal covers the page. The menu opened from it closes the
+ * remote, which would otherwise cover the menu, and keeps the focus.
+ */
+async function visitRemoteThenMenu(browser, base, problems) {
+  const fail = what => problems.push('Remote then menu: ' + what);
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, userAgent: 'Mozilla/5.0 Glasshouse-Android/0.7.0' });
+  const page = await context.newPage();
+  page.on('pageerror', e => fail(e.message));
+  try {
+    await page.addInitScript(() => { window.GlasshouseApp = { navState() {}, remoteState() {} }; });
+    await page.goto(base + '/?tab=metrics');
+    await page.waitForFunction(() => !document.getElementById('tab-metrics').hidden);
+    await page.evaluate(() => openRemote());
+    await page.waitForFunction(() => document.getElementById('remote-modal').classList.contains('shown'));
+    // As the app's button does.
+    await page.evaluate(() => openNav());
+    await page.waitForFunction(() => document.getElementById('remote-modal').hidden, null, { timeout: 3000 })
+      .catch(() => fail('the remote stayed open'));
+    const s = await page.evaluate(() => {
+      const nav = document.getElementById('sidenav'), r = nav.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { open: nav.classList.contains('open'), onTop: !!top && nav.contains(top),
+               focus: nav.contains(document.activeElement), remote: !!(history.state && history.state.remote) };
+    });
+    if (!s.open) fail('the menu did not open');
+    if (!s.onTop) fail('the menu is covered');
+    if (!s.focus) fail('the focus left the menu');
+    if (s.remote) fail('the remote\'s step was left in the history');
+  } finally {
+    await context.close();
+  }
+}
+
 function groups(web, tv) {
   return [
-    { job: 'tabs', tabs: web.map(t => ({ path: '/?tab=' + t, label: 'web ' + t })), visits: [visitHomeAnimations, visitHuesyncSettings, visitInputsAndRemote, visitSaverEntitySlots] },
+    { job: 'tabs', tabs: web.map(t => ({ path: '/?tab=' + t, label: 'web ' + t })), visits: [visitHomeAnimations, visitHuesyncSettings, visitHaUseSwitch, visitInputsAndRemote, visitKeyboardKeys, visitBrightnessKeySettings, visitRemoteFolding, visitAdblockCards, visitSaverEntitySlots, visitRemoteView, visitRemoteMotion, visitRemoteThenMenu] },
     { job: 'tabs', tabs: tv.map(t => ({ path: '/assets/dashboard.html?tab=' + t, label: 'TV ' + t })),
       visits: [visitTvDashboard, visitTvAudio, visitTvPictureWrites, visitPictureUnavailable, visitTvNonOled, visitTvHuesync] },
-    { job: 'home', tabs: [], visits: [visitHomePicture, visitHomePreview, visitHomePreviewOptions, visitHomePreviewWebos4, visitHomePreviewSize, visitHomePreviewSizeDetails, visitInputBarBehindHome, visitHomeUpDown, visitHomePointerOff, visitHomeOrder, visitHomeAvailability, visitHomeSearch, visitHomeWeather, visitHomeWeatherSetting] },
+    { job: 'home', tabs: [], visits: [visitHomeHearth, visitHomePicture, visitHomePreview, visitHomePreviewOptions, visitHomePreviewWebos4, visitHomePreviewSize, visitHomePreviewSizeDetails, visitInputBarBehindHome, visitInputBarSwitchOnOk, visitHomeBarPrewarm, visitHomeBarIconsReady, visitHomeBarTiles, visitHomeBarHaTile, visitHomeBarBesideHome, visitHomeBarScroll, visitHaBar, visitHomeHaRow, visitHomeUpDown, visitHomeFolderKeys, visitHomePointerOff, visitHomeOrder, visitHomeAvailability, visitHomeSearch, visitHomeWeather, visitHomeTopOrder, visitHomeTopOrderSetting, visitHomeWeatherSetting, visitHomeRemoteBattery, visitHomeRemoteBatterySetting] },
     { job: 'home', tabs: [], visits: [visitHomeArrangement, visitHomeVisibility, visitHomeColours, visitHomeInputsEditor, visitHomeEditor,
-      visitHomeRecentsHidden, visitHomeUploads, visitHomeShuffle, visitHomeLauncher, visitHomeReadiness, visitAudioOverride, visitHomeRecents, visitHomeGuide,
-      visitHomeFadeAndInputs] },
+      visitHomeRecentsHidden, visitHomeSaverWake, visitHomeUploads, visitHomeShuffle, visitHomeLauncher, visitHomeReadiness, visitAudioOverride, visitAudioPollStill, visitHomeRecents, visitHomeGuide,
+      visitHomeFadeAndInputs, visitHomeReturnOnce] },
     { job: 'home', tabs: [], visits: [visitHomeInternetTv, visitIptvChannels] },
     /*
      * Scrolling and motion read the row's place frame by frame, and missed
@@ -3680,7 +5887,11 @@ function groups(web, tv) {
      * have a machine to themselves; run with the rest, they wait for them.
      */
     { job: 'motion', tabs: [], visits: [visitHomeScrolling, visitHomeMotion], alone: true }
-  ].filter(g => !process.env.CHECK_JOB || g.job === process.env.CHECK_JOB);
+  ].filter(g => !process.env.CHECK_JOB || g.job === process.env.CHECK_JOB).flatMap(g => {
+    if (!process.env.CHECK_VISIT) return [g];
+    const visits = g.visits.filter(v => v.name === process.env.CHECK_VISIT);
+    return visits.length ? [{ ...g, tabs: [], visits }] : [];
+  });
 }
 
 async function runGroup(browser, group, problems, after) {
@@ -3745,11 +5956,14 @@ async function runVisit(visitOne, browser, base, problems) {
 }
 
 (async () => {
-  const browser = await chromium.launch(process.env.BROWSER_CHANNEL ? { channel: process.env.BROWSER_CHANNEL } : {});
+  const browser = await chromium.launch(process.env.BROWSER_EXECUTABLE_PATH
+    ? { executablePath: process.env.BROWSER_EXECUTABLE_PATH }
+    : process.env.BROWSER_CHANNEL ? { channel: process.env.BROWSER_CHANNEL } : {});
   if (Number(process.env.CPU_SLOWDOWN) > 1) slowCpu(browser, Number(process.env.CPU_SLOWDOWN));
   const problems = [];
   const web = webTabs(), tv = tvTabs();
   const all = groups(web, tv);
+  if (!all.length) throw new Error('No matching dashboard checks');
   const together = Promise.all(all.filter(g => !g.alone).map(g => runGroup(browser, g, problems)));
   await Promise.all([together].concat(all.filter(g => g.alone).map(g => runGroup(browser, g, problems, together))));
   await browser.close();

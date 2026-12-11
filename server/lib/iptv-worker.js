@@ -23,6 +23,7 @@
  */
 var fs = require('fs');
 var path = require('path');
+var urlLib = require('url');
 var zlib = require('zlib');
 var spawn = require('child_process').spawn;
 var StringDecoder = require('string_decoder').StringDecoder;
@@ -60,6 +61,9 @@ var NOWNEXT_AHEAD_MS = 6 * 3600000;
 var NOWNEXT_BACK_MS = 3600000;
 // The guide's window: what the grid can show.
 var GUIDE_BACK_MS = 2 * 3600000;
+// A channel with an archive keeps its past programmes as far back as the provider keeps them, to this many days.
+var ARCHIVE_DAYS_MAX = 7;
+var DAY_MS = 24 * 3600000;
 var GUIDE_AHEAD_MS = 48 * 3600000;
 var PAGE = 50;
 var PAGE_MAX = 200;
@@ -206,6 +210,11 @@ function clientFor() {
 
 function isWget(bin) { return /wget$/.test(bin); }
 
+// A value inside the double quotes of a curl config line.
+function curlConfigQuote(s) {
+  return String(s).replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 /*
  * Streams url to sink.push(text) and sink.end(). A gzip body, told by its
  * first bytes rather than its name or headers, is unzipped on the way.
@@ -237,13 +246,26 @@ function downloadOnce(url, opts, sink, cb) {
   var hdrFile = path.join(job.tmp || '/tmp', 'h-' + process.pid + '-' + Date.now());
   var maxBytes = opts.maxBytes || CEIL.downloadBytes;
   var ua = job.ua || 'Glasshouse';
+  /*
+   * A login for this one request (an Enigma2 receiver's OpenWebif asks for
+   * HTTP Basic). curl reads it from its stdin so the password is on no
+   * command line, where every process on the TV can read it; wget has no
+   * such way and gets it as arguments.
+   */
+  var auth = opts.auth && opts.auth.user ? opts.auth : null;
+  var viaStdin = !!auth && !isWget(bin);
   var args = isWget(bin)
-    ? ['-q', '-T', '60', '-U', ua, '-O', '-', '--', url]
+    ? ['-q', '-T', '60', '-U', ua].concat(auth ? ['--user=' + auth.user, '--password=' + (auth.pass || ''), '--auth-no-challenge'] : [])
+        .concat(['-O', '-', '--', url])
     : ['-sS', '-f', '-L', '--max-redirs', '5', '--proto', '=http,https', '--proto-redir', '=http,https',
        '--connect-timeout', '20', '--speed-limit', '256', '--speed-time', '60',
-       '--max-time', String(opts.timeoutS || 600), '-A', ua, '-D', hdrFile, '--', url];
+       '--max-time', String(opts.timeoutS || 600), '-A', ua, '-D', hdrFile].concat(viaStdin ? ['--basic', '-K', '-'] : []).concat(['--', url]);
   var child;
-  try { child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return cb(fail('no-client')); }
+  try { child = spawn(bin, args, { stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] }); } catch (e) { return cb(fail('no-client')); }
+  if (viaStdin) {
+    child.stdin.on('error', function () {});
+    child.stdin.end('user = "' + curlConfigQuote(auth.user + ':' + (auth.pass || '')) + '"\n');
+  }
   children.push(child);
   say({ child: child.pid });
   var bytes = 0, unzipped = 0, first = true, gunzip = null, stderr = '', done = false, sinkErr = null;
@@ -351,9 +373,9 @@ function downloadError(bin, code, stderr, hdrFile) {
 }
 
 // A small JSON document, into memory: an account answer or a category list.
-function getJson(url, maxBytes, cb) {
+function getJson(url, maxBytes, cb, auth) {
   var text = '';
-  download(url, { maxBytes: maxBytes, timeoutS: 60 }, { push: function (s) { text += s; } }, function (err) {
+  download(url, { maxBytes: maxBytes, timeoutS: 60, auth: auth }, { push: function (s) { text += s; } }, function (err) {
     if (err) return cb(err);
     var doc;
     try { doc = JSON.parse(text); } catch (e) { return cb(fail('format', { detail: 'json' })); }
@@ -378,20 +400,22 @@ function xtreamStreamUrl(src, id, ext) {
 
 /*
  * index.tsv, one live channel a line:
- *   key group name number epgId logo flags dupe shift
+ *   key group name number epgId logo flags dupe shift archive
  * flags: h needs headers, d DRM, u not http(s). dupe: "2/3" where entries
- * share name, group and tvg-id.
+ * share name, group and tvg-id. archive: days of past programmes the
+ * provider keeps (catch-up), on Xtream.
  */
 function indexLine(e) {
   var flags = (e.headers ? 'h' : '') + (e.drm ? 'd' : '') + (e.unsupported ? 'u' : '');
   return [e.key, parse.cell(e.group, 120), parse.cell(e.name, 200), parse.cell(e.number, 12), parse.cell(e.tvgId, 200),
-    parse.safeDerivedUrl(e.logo) ? e.logo.replace(/\t/g, '') : '', flags, e.dupe || '', e.shift || ''].join('\t');
+    parse.safeDerivedUrl(e.logo) ? e.logo.replace(/\t/g, '') : '', flags, e.dupe || '', e.shift || '', e.archive || ''].join('\t');
 }
 
 function readIndexLine(line) {
   var p = line.split('\t');
   if (p.length < 7) return null;
-  return { key: p[0], group: p[1], name: p[2], number: p[3], epgId: p[4], logo: p[5], flags: p[6], dupe: p[7] || '', shift: parseFloat(p[8]) || 0 };
+  return { key: p[0], group: p[1], name: p[2], number: p[3], epgId: p[4], logo: p[5], flags: p[6], dupe: p[7] || '', shift: parseFloat(p[8]) || 0,
+    archive: Math.min(ARCHIVE_DAYS_MAX, parseInt(p[9], 10) || 0) };
 }
 
 function Groups() { this.order = []; this.counts = {}; }
@@ -422,35 +446,60 @@ function writeGroups(dir, groups) {
 function playlistJob(cb) {
   var src = job.source;
   if (src.kind === 'xtream') return xtreamPlaylist(src, cb);
+  if (src.kind === 'enigma2') return enigma2Playlist(src, cb);
   m3uPlaylist(src, cb);
 }
 
 function m3uPlaylist(src, cb) {
+  readM3uFeeds([{ url: src.url }], 'm3u', cb);
+}
+
+/*
+ * The entries of one or more M3U downloads, read in turn into one snapshot.
+ * A feed may name the group its entries belong to, carry a login (auth) and
+ * a fix(e) that changes an entry or returns false to leave it out. extraMeta
+ * is added to meta.json.
+ */
+function readM3uFeeds(feeds, kind, cb, extraMeta) {
   var tmp = job.tmp;
   var entriesFile = path.join(tmp, 'entries.tmp');
   var w = new Writer(entriesFile);
   var fresh = [];
   var dupeCount = {};
   var guides = [];
-  var count = 0;
-  var reader = new parse.M3uReader(function (e) {
-    var dupeId = parse.sha1([e.name, e.group, e.tvgId].join('\u0001')).slice(0, 16);
-    var ord = dupeCount[dupeId] = (dupeCount[dupeId] || 0) + 1;
-    var digest = parse.urlDigest(e.url), hint = parse.entryHint(e);
-    fresh.push({ digest: digest, hint: hint });
-    w.line([digest, hint, dupeId, ord, parse.cell(e.group, 120), parse.cell(e.name, 200), parse.cell(e.number, 12), parse.cell(e.tvgId, 200),
-      parse.safeDerivedUrl(e.logo) ? e.logo.replace(/\t/g, '') : '', (e.headers ? 'h' : '') + (e.drm ? 'd' : '') + (e.unsupported ? 'u' : ''),
-      e.shift || '', e.url.replace(/[\t\n]/g, '')].join('\t'));
-    if (++count % 20000 === 0) say({ progress: { entries: count } });
-  }, function (u) { if (parse.safeDerivedUrl(u) && guides.length < 4 && guides.indexOf(u) === -1) guides.push(u); });
-  var sawText = false;
-  download(src.url, { maxBytes: CEIL.downloadBytes, timeoutS: 600 }, {
-    push: function (s) { if (!sawText && /\S/.test(s)) sawText = true; reader.push(s); },
-    end: function () { reader.end(); }
-  }, function (err) {
+  var count = 0, dropped = 0, sawHeader = false, nextFeed = 0;
+
+  function readFeed() {
+    if (nextFeed >= feeds.length) return finishFeeds();
+    var feed = feeds[nextFeed++];
+    var reader = new parse.M3uReader(function (e) {
+      if (feed.group !== undefined) e.group = feed.group;
+      if (feed.fix && feed.fix(e) === false) return;
+      var dupeId = parse.sha1([e.name, e.group, e.tvgId].join('\u0001')).slice(0, 16);
+      var ord = dupeCount[dupeId] = (dupeCount[dupeId] || 0) + 1;
+      var digest = parse.urlDigest(e.url), hint = parse.entryHint(e);
+      fresh.push({ digest: digest, hint: hint });
+      w.line([digest, hint, dupeId, ord, parse.cell(e.group, 120), parse.cell(e.name, 200), parse.cell(e.number, 12), parse.cell(e.tvgId, 200),
+        parse.safeDerivedUrl(e.logo) ? e.logo.replace(/\t/g, '') : '', (e.headers ? 'h' : '') + (e.drm ? 'd' : '') + (e.unsupported ? 'u' : ''),
+        e.shift || '', e.url.replace(/[\t\n]/g, '')].join('\t'));
+      if (++count % 20000 === 0) say({ progress: { entries: count } });
+    }, function (u) { if (parse.safeDerivedUrl(u) && guides.length < 4 && guides.indexOf(u) === -1) guides.push(u); });
+    download(feed.url, { maxBytes: CEIL.downloadBytes, timeoutS: 600, auth: feed.auth }, {
+      push: function (s) { reader.push(s); },
+      end: function () { reader.end(); }
+    }, function (err) {
+      dropped += reader.dropped || 0;
+      sawHeader = sawHeader || !!reader.seenHeader;
+      if (err) { try { w.close(); } catch (e) {} return cb(err); }
+      // Several downloads from one host: a request at a time, a pause between.
+      if (nextFeed < feeds.length) return setTimeout(readFeed, REQUEST_GAP_MS);
+      readFeed();
+    });
+  }
+
+  function finishFeeds() {
     try { w.close(); } catch (e) {}
-    if (err) return cb(err);
-    if (!count) return cb(fail(reader.seenHeader ? 'empty' : 'format', { detail: 'm3u' }));
+    if (!count) return cb(fail(sawHeader ? 'empty' : 'format', { detail: kind }));
     // Keys from the last snapshot, carried where the entry is the same one.
     var old = [];
     if (job.prev) {
@@ -483,12 +532,15 @@ function m3uPlaylist(src, cb) {
     index.close(); urls.close(); keyFile.close();
     try { fs.unlinkSync(entriesFile); } catch (e) {}
     if (guides.length) writeLimited(path.join(tmp, 'guides.txt'), guides.join('\n'), 16384);
-    var meta = { kind: 'm3u', at: Date.now(), channels: count, dropped: reader.dropped, groupsTotal: groups.order.length,
+    var meta = { kind: kind, at: Date.now(), channels: count, dropped: dropped, groupsTotal: groups.order.length,
       groups: groups.list(200), headers: flagged.headers, drm: flagged.drm, guideInPlaylist: guides.length > 0 };
+    if (extraMeta) Object.keys(extraMeta).forEach(function (k) { meta[k] = extraMeta[k]; });
     writeMeta(tmp, meta);
     writeGroups(tmp, groups);
     cb(null, { channels: count, groups: groups.order.length });
-  });
+  }
+
+  readFeed();
 }
 
 function writeMeta(dir, meta) {
@@ -528,7 +580,8 @@ function xtreamPlaylist(src, cb) {
         if (!(id >= 0)) return;
         var e = { key: 'x' + id, group: catNames[String(s.category_id)] || '', name: String(s.name || ''),
           number: s.num !== undefined && s.num !== null ? String(s.num) : '', tvgId: String(s.epg_channel_id || ''),
-          logo: String(s.stream_icon || ''), radio: s.stream_type === 'radio_streams' };
+          logo: String(s.stream_icon || ''), radio: s.stream_type === 'radio_streams',
+          archive: String(s.tv_archive) === '1' ? Math.min(ARCHIVE_DAYS_MAX, parseInt(s.tv_archive_duration, 10) || 1) : 0 };
         var dupeId = parse.sha1([e.name, e.group, e.tvgId].join('\u0001')).slice(0, 16);
         e.ord = dupeCount[dupeId] = (dupeCount[dupeId] || 0) + 1;
         e.dupeId = dupeId;
@@ -555,7 +608,7 @@ function xtreamPlaylist(src, cb) {
         var meta = { kind: 'xtream', at: Date.now(), channels: count, dropped: 0, groupsTotal: groups.order.length,
           groups: groups.list(200), headers: 0, drm: 0, guideInPlaylist: false,
           account: { expires: acct.expires, maxConnections: acct.maxConnections, activeConnections: acct.activeConnections,
-            trial: acct.trial, format: ext, formats: acct.formats } };
+            trial: acct.trial, format: ext, formats: acct.formats, utcOffset: acct.utcOffset } };
         writeMeta(tmp, meta);
         writeGroups(tmp, groups);
         cb(null, { channels: count, groups: groups.order.length });
@@ -580,6 +633,140 @@ function relabelDupes(file, dupeCount) {
   });
   out.close();
   fs.renameSync(file + '.new', file);
+}
+
+// ---------------------------------------------------------------- Enigma2
+
+/*
+ * A satellite or cable receiver running Enigma2 (OpenATV, OpenPLi, ...), read
+ * through its OpenWebif like a playlist. Its bouquets are the groups. A
+ * bouquet's channels come from the receiver's own M3U export, which already
+ * has each channel's stream URL (its port is the receiver's own setting), its
+ * picon and its service reference; that reference is the channel's guide id,
+ * so the receiver's guide matches every channel it has one for, by id and not
+ * by a name that may differ.
+ */
+var ENIGMA2_BOUQUETS_MAX = 200;
+// The guide the receiver holds is as long as its broadcasters send: asked for a week.
+var ENIGMA2_AHEAD_MS = 7 * 24 * 3600000;
+var ENIGMA2_EVENTS_MAX = 2500;
+var ENIGMA2_DESC_MAX = 240;
+
+function enigma2Url(src, p) {
+  return String(src.server || '').replace(/\/+$/, '') + p;
+}
+
+function enigma2Auth(src) {
+  return src && src.user ? { user: src.user, pass: src.pass || '' } : null;
+}
+
+function withoutUserInfo(u) {
+  return String(u || '').replace(/^(https?:\/\/)[^\/?#@]*@/i, '$1');
+}
+
+// The characters a URL cannot carry as they are, in a picon's name for one.
+function encodeUrlChars(u) {
+  return String(u || '').replace(/[^\x21-\x7e]/g, function (c) {
+    try { return encodeURIComponent(c); } catch (e) { return ''; }
+  });
+}
+
+/*
+ * The receiver's TV bouquets, [{ref, name}]: services whose reference starts
+ * 1:7:, the rest being channels. Also the check that the address and login
+ * are right, which a 401 answers as a login refused.
+ */
+function enigma2Bouquets(src, cb) {
+  var list = [];
+  var reader = new parse.JsonArrayReader(function (s) {
+    if (!s || typeof s !== 'object') return;
+    var ref = String(s.servicereference || ''), name = String(s.servicename || '');
+    if (!/^1:7:/.test(ref) || !name || list.length >= ENIGMA2_BOUQUETS_MAX) return;
+    list.push({ ref: ref, name: name });
+  });
+  download(enigma2Url(src, '/api/getservices'), { maxBytes: 2 * MB, timeoutS: 60, auth: enigma2Auth(src) }, reader, function (err) {
+    if (err) return cb(err);
+    if (reader.notArray() !== null) return cb(fail('format', { detail: 'bouquets' }));
+    cb(null, list);
+  });
+}
+
+/*
+ * Whether the receiver serves HLS, as OpenWebif's WebTV page says: openATV's
+ * HLS server (enigma2-live555, HLS in Transcoding Settings) puts its address
+ * into the page's player setup, empty when it is off. { port, path }, or
+ * null: off, an older OpenWebif, or an address with a login, which the TV's
+ * player cannot send. Its own port is never asked: any request there starts
+ * the receiver's encoder.
+ */
+var ENIGMA2_HLS_PAGE_MAX = 64 * 1024;
+function enigma2Hls(src, cb) {
+  var text = '';
+  var sink = { push: function (t) { if (text.length < ENIGMA2_HLS_PAGE_MAX) text += t; } };
+  download(enigma2Url(src, '/ajax/webtv'), { maxBytes: ENIGMA2_HLS_PAGE_MAX, timeoutS: 30, auth: enigma2Auth(src) }, sink, function (err) {
+    if (err) return cb(null);
+    cb(enigma2HlsFrom(text));
+  });
+}
+function enigma2HlsFrom(text) {
+  var m = /playerObj\.setup\(\s*'[^']*'\s*,\s*'[^']*'\s*,\s*'([^']*)'/.exec(String(text || ''));
+  if (!m || !m[1]) return null;
+  var u = urlLib.parse(m[1]);
+  if (u.auth || u.protocol !== 'http:') return null;
+  var port = +(u.port || 80), name = String(u.pathname || '').replace(/^\//, '').replace(/\.m3u8$/i, '');
+  if (!(port > 0 && port < 65536) || !/^[A-Za-z0-9._-]{1,64}$/.test(name)) return null;
+  return { port: port, path: name };
+}
+
+/*
+ * Whether the receiver can transcode a channel, as OpenWebif's /api/about
+ * says (info.transcoding, from the box's own capabilities). Its encoder's
+ * port is never asked here: a request there starts the encoder.
+ */
+var ENIGMA2_ABOUT_MAX = 256 * 1024;
+function enigma2Transcoding(src, cb) {
+  var text = '';
+  var sink = { push: function (t) { if (text.length < ENIGMA2_ABOUT_MAX) text += t; } };
+  download(enigma2Url(src, '/api/about'), { maxBytes: ENIGMA2_ABOUT_MAX, timeoutS: 30, auth: enigma2Auth(src) }, sink, function (err) {
+    if (err) return cb(false);
+    cb(enigma2TranscodingFrom(text));
+  });
+}
+function enigma2TranscodingFrom(text) {
+  try { return JSON.parse(text).info.transcoding === true; } catch (e) { return false; }
+}
+
+function enigma2Playlist(src, cb) {
+  enigma2Bouquets(src, function (err, bouquets) {
+    if (err) return cb(err);
+    if (!bouquets.length) return cb(fail('empty', { detail: 'bouquets' }));
+    var auth = enigma2Auth(src);
+    var feeds = bouquets.map(function (b) {
+      var position = 0;
+      return {
+        url: enigma2Url(src, '/web/services.m3u?bRef=' + encodeURIComponent(b.ref)),
+        auth: auth,
+        group: b.name,
+        fix: function (e) {
+          // A marker is a heading in the bouquet, not a channel.
+          if (/^1:64:/.test(e.tvgId)) return false;
+          // The number of the channel in its bouquet, as the receiver lists it.
+          e.number = String(++position);
+          // A receiver with a login puts a session (-sid:token@) into every address, new on each read: the
+          // channel's key would move with it and the logo would be refused. The login is sent apart instead.
+          e.url = withoutUserInfo(e.url);
+          e.logo = encodeUrlChars(withoutUserInfo(e.logo));
+          return true;
+        }
+      };
+    });
+    say({ progress: { bouquets: bouquets.length } });
+    enigma2Hls(src, function (hls) {
+      enigma2Transcoding(src, function (transcoding) {
+        readM3uFeeds(feeds, 'enigma2', cb, { bouquets: bouquets.length, hls: hls, transcoding: transcoding });
+      });
+    });
+  });
 }
 
 // ---------------------------------------------------------------- selection
@@ -636,14 +823,16 @@ function selectJob(cb) {
     if (ep && ep.length < 2) ep.push(e);
   });
   if (!ok) return cb(fail('no-snapshot'));
-  var rematch = {};
+  var rematch = {}, taken = {};
   Object.keys(wanted).forEach(function (k) {
     if (found[k]) return;
     var w = wanted[k];
     var ng = w.name ? byNameGroup[nameGroupOf(w.name, w.group)] || [] : [];
     var ep = w.epgId ? byEpg[w.epgId] || [] : [];
     var hit = ng.length === 1 ? ng[0] : ep.length === 1 ? ep[0] : null;
-    if (hit && !wanted.hasOwnProperty(hit.key) && !found[hit.key]) {
+    // A key a group section already carries still follows: only a second wanted key may not claim it too.
+    if (hit && !wanted.hasOwnProperty(hit.key) && !taken[hit.key]) {
+      taken[hit.key] = true;
       found[hit.key] = hit;
       rematch[k] = hit.key;
     } else missingKeys.push(k);
@@ -675,6 +864,7 @@ function selectJob(cb) {
     channels[k] = { name: parse.clip(e.name, 80), group: e.group, number: e.number, epgId: parse.clip(e.epgId, 120),
       logo: null, headers: e.flags.indexOf('h') !== -1, drm: e.flags.indexOf('d') !== -1,
       unsupported: e.flags.indexOf('u') !== -1, dupe: e.dupe, shift: e.shift || 0 };
+    if (e.archive) channels[k].archive = e.archive;
   });
   (job.favs || []).forEach(logoFor);
   (job.keys || []).forEach(function (w) { logoFor(rematch[w.key] || w.key); });
@@ -721,6 +911,16 @@ function carryFile(from, to) {
  * cb(got, left, failures).
  */
 var LOGO_RETRY_MS = 24 * 3600000;
+
+// A receiver's picons are behind its login, sent to its own address only.
+function logoAuth(url) {
+  var src = job.source;
+  if (!src || src.kind !== 'enigma2' || !src.user) return null;
+  var host = /^https?:\/\/([^\/?#]+)/i.exec(String(url));
+  var own = /^https?:\/\/([^\/?#]+)/i.exec(String(src.server || ''));
+  return host && own && host[1].toLowerCase() === own[1].toLowerCase() ? enigma2Auth(src) : null;
+}
+
 function fetchLogos(list, dir, prevDir, failedBefore, cb) {
   var got = {}, total = 0, i = 0, fetched = 0, left = 0, seen = {}, now = Date.now();
   var failures = {};
@@ -752,7 +952,7 @@ function fetchLogos(list, dir, prevDir, failedBefore, cb) {
   }
   function download1(l, file) {
     var bufs = [], size = 0;
-    download(l.url, { maxBytes: CEIL.logoBytes, timeoutS: 15, binary: true }, {
+    download(l.url, { maxBytes: CEIL.logoBytes, timeoutS: 15, binary: true, auth: logoAuth(l.url) }, {
       push: function (b) { bufs.push(b); size += b.length; }
     }, function (err) {
       var buf = err ? null : Buffer.concat(bufs, size);
@@ -778,22 +978,26 @@ function fetchLogos(list, dir, prevDir, failedBefore, cb) {
  * schedule/<key>/<YYYYMMDD>.json, a UTC day of one channel each, for the
  * grid; nownext.json for the row, the band and the channel list.
  */
+function writeChannelDays(dir, key, list) {
+  var days = {};
+  list.forEach(function (p) {
+    var d = new Date(p.start), day = d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
+    (days[day] = days[day] || []).push([p.start, p.stop, parse.clip(p.title, 120), parse.clip(p.desc, p.descMax || 400)]);
+  });
+  mkdirs(path.join(dir, 'schedule', key));
+  Object.keys(days).forEach(function (day) {
+    var text = JSON.stringify(days[day]);
+    charge(Buffer.byteLength(text, 'utf8'));
+    fs.writeFileSync(path.join(dir, 'schedule', key, day + '.json'), text, { mode: 384 });
+  });
+}
+
 function writeSchedule(dir, progs, now, carried) {
   mkdirs(path.join(dir, 'schedule'));
   Object.keys(progs).forEach(function (key) {
     var list = progs[key];
     if (!list.length || (carried && carried[key])) return;
-    var days = {};
-    list.forEach(function (p) {
-      var d = new Date(p.start), day = d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
-      (days[day] = days[day] || []).push([p.start, p.stop, parse.clip(p.title, 120), parse.clip(p.desc, p.descMax || 400)]);
-    });
-    mkdirs(path.join(dir, 'schedule', key));
-    Object.keys(days).forEach(function (day) {
-      var text = JSON.stringify(days[day]);
-      charge(Buffer.byteLength(text, 'utf8'));
-      fs.writeFileSync(path.join(dir, 'schedule', key, day + '.json'), text, { mode: 384 });
-    });
+    writeChannelDays(dir, key, list);
   });
   writeNowNext(dir, progs, now);
 }
@@ -827,9 +1031,9 @@ function carryGuide(prevGuide, out, keys, progs, now) {
   var carried = {};
   if (!prevGuide) return carried;
   var from = path.join(prevGuide, 'schedule');
-  var oldest = utcDay(now - GUIDE_BACK_MS - 24 * 3600000);
   keys.forEach(function (key) {
     if (!/^[a-z][0-9a-z]{1,24}$/.test(key)) return;
+    var oldest = utcDay(now - guideBack(key) - DAY_MS);
     var days;
     try { days = fs.readdirSync(path.join(from, key)); } catch (e) { return; }
     var list = [];
@@ -849,6 +1053,15 @@ function carryGuide(prevGuide, out, keys, progs, now) {
     progs[key] = list;
   });
   return carried;
+}
+
+// Past programmes kept for a channel: enough for one every quarter of an hour.
+function pastCap(backMs) { return Math.ceil(backMs / 900000) + 2; }
+
+// How far back a channel's guide goes: its archive's days, else the grid's two hours.
+function guideBack(key) {
+  var days = job && job.archive && job.archive[key];
+  return days > 0 ? Math.min(ARCHIVE_DAYS_MAX, days) * DAY_MS : GUIDE_BACK_MS;
 }
 
 function utcDay(ms) {
@@ -871,6 +1084,17 @@ function tidy(list, shiftMs) {
   return out;
 }
 
+// A guide link and the login written into it, apart: { url, auth }, auth null for a bare link.
+function guideLogin(u) {
+  u = String(u || '');
+  var m = /^https?:\/\/([^\/?#@]*)@/i.exec(u);
+  if (!m) return { url: u, auth: null };
+  var colon = m[1].indexOf(':');
+  var user = colon === -1 ? m[1] : m[1].slice(0, colon), pass = colon === -1 ? '' : m[1].slice(colon + 1);
+  try { user = decodeURIComponent(user); pass = decodeURIComponent(pass); } catch (e) { return { url: u, auth: null }; }
+  return { url: withoutUserInfo(u), auth: user ? { user: user, pass: pass } : null };
+}
+
 function guideJob(cb) {
   var now = Date.now(), from = now - GUIDE_BACK_MS, to = now + GUIDE_AHEAD_MS;
   var wanted = job.channels || [];
@@ -878,8 +1102,19 @@ function guideJob(cb) {
   wanted.forEach(function (w) {
     progs[w.key] = [];
     caps[w.key] = w.fav ? { to: to, n: 400, desc: 400 } : { to: Math.min(to, now + GUIDE_LINEUP_AHEAD_MS), n: GUIDE_LINEUP_PROGS, desc: GUIDE_LINEUP_DESC };
+    // Programmes over count apart, so a channel's archive does not crowd out what is to come.
+    var back = guideBack(w.key);
+    caps[w.key].from = now - back;
+    caps[w.key].past = pastCap(back);
+    if (now - back < from) from = now - back;
   });
-  var urls = (job.urls || []).filter(parse.safeDerivedUrl).slice(0, 4);
+  /*
+   * The owner's own link may carry a login, as the playlist link may. It goes
+   * as HTTP Basic (to curl on its standard input, where a tuner's does) and
+   * the address is asked for without it. A link found in a playlist never
+   * has one: iptv.js leaves those out.
+   */
+  var urls = (job.urls || []).map(guideLogin).filter(function (g) { return parse.safeDerivedUrl(g.url); }).slice(0, 4);
   if (!urls.length) return cb(fail('no-guide'));
   /*
    * Only guide channels that could match an added one are kept: a guide can
@@ -893,8 +1128,17 @@ function guideJob(cb) {
     [parse.normalise(w.epgId), parse.normalise(w.name)].forEach(function (n) { if (n) wantedNorms[n] = true; });
   });
   var map = null, byGuide = {}, matched = 0, anyOk = false, lastErr = null, i = 0;
+  var dirty = true, sourceStarts = {};
   function resolve() {
-    map = parse.matchGuide(wanted, guideIds);
+    var next = parse.matchGuide(wanted, guideIds);
+    if (map) {
+      // Drop programmes from this feed if a later channel changes the match.
+      Object.keys(map).forEach(function (k) {
+        if (map[k] !== next[k]) progs[k].length = sourceStarts[k];
+      });
+    }
+    map = next;
+    dirty = false;
     byGuide = {};
     Object.keys(map).forEach(function (k) { (byGuide[map[k]] = byGuide[map[k]] || []).push(k); });
     matched = Object.keys(map).length;
@@ -905,39 +1149,58 @@ function guideJob(cb) {
       var shifts = {};
       wanted.forEach(function (w) { shifts[w.key] = (w.shift || 0) * 3600000; });
       Object.keys(progs).forEach(function (k) { progs[k] = tidy(progs[k], shifts[k]); });
+      // An archive's days the new guide no longer lists stay, from the last one.
+      var archived = Object.keys(progs).filter(function (k) { return progs[k].length && guideBack(k) > GUIDE_BACK_MS; });
+      if (job.prevGuide && archived.length) {
+        keepEarlier(progs, job.prevGuide, now, {}, archived);
+        archived.forEach(function (k) { progs[k] = tidy(progs[k], 0); });
+      }
       var none = Object.keys(progs).filter(function (k) { return !progs[k].length; });
       var carried = carryGuide(job.prevGuide, job.tmp, none, progs, now);
       writeSchedule(job.tmp, progs, now, carried);
       return cb(null, { matched: matched, channels: wanted.length, carried: Object.keys(carried).length });
     }
-    var url = urls[i++];
+    var g = urls[i++];
     map = null;
+    dirty = true;
+    Object.keys(progs).forEach(function (k) { sourceStarts[k] = progs[k].length; });
     var reader = new parse.XmltvReader(function (c) {
       if (!c.id) return;
-      if (wantedIds[c.id]) guideIds.ids[c.id] = true;
+      // Some XMLTV feeds interleave each channel with its programmes.
+      if (wantedIds[c.id] && !guideIds.ids[c.id]) {
+        guideIds.ids[c.id] = true;
+        dirty = true;
+      }
       var norms = [parse.normalise(c.id)].concat(c.names.map(parse.normalise));
       var seen = {};
       norms.forEach(function (n) {
         if (!n || seen[n] || !wantedNorms[n]) return;
         seen[n] = true;
         var l = guideIds.byNorm[n] = guideIds.byNorm[n] || [];
-        if (l.indexOf(c.id) === -1 && l.length < 3) l.push(c.id);
+        if (l.indexOf(c.id) === -1 && l.length < 3) {
+          l.push(c.id);
+          dirty = true;
+        }
       });
     }, function (p) {
-      if (!map) resolve();
+      if (dirty) resolve();
       var keys = byGuide[p.channel];
       if (!keys || p.start === null) return;
       if (p.start > to || (p.stop !== null && p.stop < from)) return;
       var title = p.title + (p.sub && p.sub !== p.title ? ': ' + p.sub : '');
       keys.forEach(function (k) {
         var cap = caps[k];
-        if (p.start > cap.to || progs[k].length >= cap.n) return;
+        if (p.start > cap.to || (p.stop !== null && p.stop < cap.from)) return;
+        if (p.stop !== null && p.stop <= now) {
+          if (cap.past <= 0) return;
+          cap.past--;
+        } else if (cap.n-- <= 0) return;
         progs[k].push({ start: p.start, stop: p.stop, title: title, desc: p.desc, descMax: cap.desc });
       });
     });
-    download(url, { maxBytes: CEIL.downloadBytes, timeoutS: 1200 }, reader, function (err) {
+    download(g.url, { maxBytes: CEIL.downloadBytes, timeoutS: 1200, auth: g.auth }, reader, function (err) {
       if (err) { lastErr = err; return nextUrl(); }
-      if (!map) resolve();
+      if (dirty) resolve();
       anyOk = true;
       say({ progress: { guide: i, programmes: reader.programmes } });
       nextUrl();
@@ -966,7 +1229,11 @@ function epgJob(cb) {
       return cb(null, { channels: okCount, carried: Object.keys(carried).length });
     }
     var c = list[i++];
-    getJson(xtreamApi(src, 'get_short_epg', '&stream_id=' + c.key.slice(1) + '&limit=' + (job.limit || 12)), 2 * MB, function (err, doc) {
+    // A channel with an archive: its whole guide, past programmes included; else the next few.
+    var archive = guideBack(c.key) > GUIDE_BACK_MS;
+    var ask = archive ? xtreamApi(src, 'get_simple_data_table', '&stream_id=' + c.key.slice(1)) :
+      xtreamApi(src, 'get_short_epg', '&stream_id=' + c.key.slice(1) + '&limit=' + (job.limit || 12));
+    getJson(ask, archive ? 8 * MB : 2 * MB, function (err, doc) {
       // An expired or disabled account answers 200 with auth 0: stop, as for a 401.
       var refused = !err && doc && typeof doc === 'object' && doc.user_info && !parse.xtreamAccount(doc).ok;
       if (refused) return cb(fail('login'));
@@ -980,9 +1247,11 @@ function epgJob(cb) {
         okCount++;
         var l = doc && Object.prototype.toString.call(doc.epg_listings) === '[object Array]' ? doc.epg_listings : [];
         progs[c.key] = [];
+        var oldest = now - guideBack(c.key), past = pastCap(guideBack(c.key)), ahead = 400;
         l.forEach(function (p) {
           var s = parseInt(p.start_timestamp, 10) * 1000, e = parseInt(p.stop_timestamp, 10) * 1000;
-          if (!(s > 0) || !(e > s)) return;
+          if (!(s > 0) || !(e > s) || e < oldest || s > now + GUIDE_AHEAD_MS) return;
+          if (e <= now ? past-- <= 0 : ahead-- <= 0) return;
           progs[c.key].push({ start: s, stop: e, title: parse.maybeBase64(p.title), desc: parse.maybeBase64(p.description) });
         });
       }
@@ -996,16 +1265,20 @@ function epgJob(cb) {
  * (seen at 19:49 for one that ran 19:00 to 20:00): from the last guide, a
  * programme already started is kept where the new answer has nothing at
  * that time. A channel whose request failed keeps all of its last guide.
+ * The same keeps an archive's earlier days when a new guide starts later.
+ * only: the channels to do it for, else all.
  */
-function keepEarlier(progs, guideDir, now, failed) {
-  Object.keys(progs).forEach(function (key) {
+function keepEarlier(progs, guideDir, now, failed, only) {
+  (only || Object.keys(progs)).forEach(function (key) {
     var fresh = progs[key], dir = path.join(guideDir, 'schedule', key), days = [];
+    // A channel with an archive keeps its past programmes for as long as the provider does.
+    var back = guideBack(key) > GUIDE_BACK_MS ? guideBack(key) : NOWNEXT_BACK_MS;
     try { days = fs.readdirSync(dir); } catch (e) { return; }
     days.forEach(function (d) {
       var list = [];
       try { list = JSON.parse(fs.readFileSync(path.join(dir, d), 'utf8')); } catch (e) { return; }
       list.forEach(function (p) {
-        if (!(p[1] > now - NOWNEXT_BACK_MS)) return;
+        if (!(p[1] > now - back)) return;
         if (!failed[key] && p[0] > now) return;
         for (var i = 0; i < fresh.length; i++) if (fresh[i].start < p[1] && p[0] < fresh[i].stop) return;
         fresh.push({ start: p[0], stop: p[1], title: p[2], desc: p[3] || '' });
@@ -1077,6 +1350,49 @@ function browseJob(cb) {
   cb(null, { total: n });
 }
 
+
+/*
+ * Programmes in the guide whose title or description has every word of the
+ * query, for the lineup's channels: those on now and to come, and those gone
+ * by that a channel's archive still has (job.keys: [{ key, archive }]).
+ * On now first, then what comes soonest, then the archive's latest.
+ */
+function findJob(cb) {
+  var words = parse.fold(job.q).split(/\s+/).filter(Boolean).slice(0, 6);
+  var now = Date.now(), live = [], ahead = [], past = [], seen = 0;
+  var sched = path.join(job.guide, 'schedule');
+  (job.keys || []).forEach(function (k) {
+    if (!/^[a-z][0-9a-z]{1,24}$/.test(k.key)) return;
+    var oldest = k.archive > 0 ? now - Math.min(ARCHIVE_DAYS_MAX, k.archive) * DAY_MS : now;
+    var days;
+    try { days = fs.readdirSync(path.join(sched, k.key)); } catch (e) { return; }
+    var firstDay = utcDay(oldest - DAY_MS);
+    days.forEach(function (d) {
+      if (!/^\d{8}\.json$/.test(d) || d.slice(0, 8) < firstDay) return;
+      var list;
+      try { list = JSON.parse(fs.readFileSync(path.join(sched, k.key, d), 'utf8')); } catch (e) { return; }
+      list.forEach(function (p) {
+        if (!p || !(p[1] > oldest)) return;
+        seen++;
+        var title = parse.fold(p[2]), desc = parse.fold(p[3]);
+        for (var i = 0; i < words.length; i++) if (title.indexOf(words[i]) === -1 && desc.indexOf(words[i]) === -1) return;
+        var hit = { key: k.key, start: p[0], stop: p[1], title: parse.clip(p[2], 120), inTitle: true };
+        for (var j = 0; j < words.length; j++) if (title.indexOf(words[j]) === -1) hit.inTitle = false;
+        (p[1] <= now ? past : p[0] <= now ? live : ahead).push(hit);
+      });
+    });
+  });
+  // A match in the title before one only in the description.
+  var byTitle = function (a, b) { return (b.inTitle ? 1 : 0) - (a.inTitle ? 1 : 0); };
+  live.sort(function (a, b) { return byTitle(a, b) || a.start - b.start; });
+  ahead.sort(function (a, b) { return byTitle(a, b) || a.start - b.start; });
+  past.sort(function (a, b) { return byTitle(a, b) || b.start - a.start; });
+  var out = live.slice(0, 20).concat(ahead.slice(0, 25), past.slice(0, 15));
+  out.forEach(function (h) { delete h.inTitle; });
+  writeResult({ q: words.join(' '), total: live.length + ahead.length + past.length, channels: out });
+  cb(null, { programmes: seen });
+}
+
 /*
  * Every word of the query somewhere in the name, case and accents aside;
  * names starting with the query first.
@@ -1103,10 +1419,106 @@ function searchJob(cb) {
   cb(null, { total: total });
 }
 
+/*
+ * An Enigma2 receiver's guide for the lineup's channels, a request for each
+ * bouquet the lineup has channels in. The answer (epgmulti) is every event
+ * the receiver holds for the bouquet, tens of MB for a large one, grouped by
+ * channel, so it is read as it arrives and a channel's days are written as
+ * soon as the next channel starts: memory holds one channel, not the guide.
+ */
+function enigma2EpgJob(cb) {
+  var src = job.source, now = Date.now(), from = now - GUIDE_BACK_MS, to = now + ENIGMA2_AHEAD_MS;
+  var wanted = job.channels || [];
+  var shiftOf = {}, groups = {}, nn = {}, written = {}, eventsRead = 0;
+  wanted.forEach(function (w) {
+    if (!w.epgId) return;
+    shiftOf[w.key] = (w.shift || 0) * 3600000;
+    var g = groups[w.group || ''] = groups[w.group || ''] || {};
+    (g[w.epgId] = g[w.epgId] || []).push(w.key);
+  });
+  var auth = enigma2Auth(src);
+
+  // The lists of one service, tidied for each of its channels and written.
+  function flush(refs, ref, list) {
+    if (!list.length || written[ref]) return;
+    written[ref] = true;
+    (refs[ref] || []).forEach(function (key) {
+      var own = list.map(function (p) { return { start: p.start, stop: p.stop, title: p.title, desc: p.desc, descMax: ENIGMA2_DESC_MAX }; });
+      own = tidy(own, shiftOf[key] || 0);
+      if (!own.length) return;
+      writeChannelDays(job.tmp, key, own);
+      nn[key] = own.filter(function (p) { return p.stop > now - NOWNEXT_BACK_MS && p.start < now + NOWNEXT_AHEAD_MS; }).slice(0, 12);
+    });
+  }
+
+  function readBouquet(refs, bouquet, done) {
+    var current = null, list = [];
+    var reader = new parse.JsonArrayReader(function (ev) {
+      if (!ev || typeof ev !== 'object' || !refs[ev.sref]) return;
+      eventsRead++;
+      if (ev.sref !== current) {
+        if (current !== null) flush(refs, current, list);
+        current = ev.sref;
+        list = [];
+      }
+      var start = parseInt(ev.begin_timestamp, 10) * 1000, length = parseInt(ev.duration_sec, 10) * 1000;
+      if (!(start > 0) || !(length > 0) || start > to || start + length < from || list.length >= ENIGMA2_EVENTS_MAX) return;
+      // OpenWebif HTML-escapes a programme's title and descriptions (&quot;, &amp;) in its JSON.
+      list.push({ start: start, stop: start + length, title: parse.unescapeXml(ev.title || ''),
+        desc: parse.unescapeXml(ev.longdesc || ev.shortdesc || '') });
+    });
+    var url = enigma2Url(src, '/api/epgmulti?bRef=' + encodeURIComponent(bouquet.ref) + '&time=' + Math.floor(from / 1000) +
+      '&endTime=' + Math.floor(to / 1000));
+    download(url, { maxBytes: CEIL.downloadBytes, timeoutS: 900, auth: auth }, reader, function (err) {
+      if (!err && current !== null) flush(refs, current, list);
+      done(err);
+    });
+  }
+
+  enigma2Bouquets(src, function (err, bouquets) {
+    if (err) return cb(err);
+    var byName = {};
+    bouquets.forEach(function (b) { if (!byName.hasOwnProperty(b.name)) byName[b.name] = b; });
+    var todo = Object.keys(groups).map(function (name) {
+      var b = byName[name];
+      // A name cut short in added.json still finds its bouquet.
+      if (!b) bouquets.forEach(function (x) { if (!b && name && x.name.indexOf(name) === 0) b = x; });
+      return b ? { bouquet: b, refs: groups[name] } : null;
+    }).filter(Boolean);
+    var i = 0, failures = 0, lastErr = null;
+    (function next() {
+      if (finished) return;
+      if (i >= todo.length) {
+        if (!Object.keys(written).length) return cb(failures ? lastErr : fail('no-guide'));
+        // A channel the receiver has no guide for keeps the last one it had.
+        var none = wanted.filter(function (w) { return w.epgId && !nn.hasOwnProperty(w.key); }).map(function (w) { return w.key; });
+        var carried = carryGuide(job.prevGuide, job.tmp, none, nn, now);
+        writeNowNext(job.tmp, nn, now);
+        return cb(null, { channels: Object.keys(nn).length - Object.keys(carried).length, carried: Object.keys(carried).length, events: eventsRead });
+      }
+      var item = todo[i++];
+      readBouquet(item.refs, item.bouquet, function (err2) {
+        if (err2) {
+          // A login refused or a receiver that is busy stops the job; one bouquet that failed does not.
+          if (err2.code === 'login' || err2.code === 'busy') return cb(err2);
+          failures++;
+          lastErr = err2;
+        }
+        setTimeout(next, REQUEST_GAP_MS);
+      });
+    })();
+  });
+}
+
 // ---------------------------------------------------------------- start
 
-var JOBS = { playlist: playlistJob, select: selectJob, guide: guideJob, epg: epgJob, nownext: nownextJob,
-  browse: browseJob, search: searchJob };
+var JOBS = { playlist: playlistJob, select: selectJob, guide: guideJob, epg: epgByKind, nownext: nownextJob,
+  browse: browseJob, search: searchJob, find: findJob };
+
+function epgByKind(cb) {
+  if (job.source && job.source.kind === 'enigma2') return enigma2EpgJob(cb);
+  epgJob(cb);
+}
 
 function run() {
   process.umask(umask);
@@ -1164,4 +1576,5 @@ if (require.main === module) {
   });
 }
 
-module.exports = { _download: download, _downloadError: downloadError, _tidy: tidy };
+module.exports = { _download: download, _downloadError: downloadError, _tidy: tidy, _enigma2HlsFrom: enigma2HlsFrom,
+  _enigma2TranscodingFrom: enigma2TranscodingFrom };

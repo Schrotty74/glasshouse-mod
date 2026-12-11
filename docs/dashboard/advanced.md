@@ -65,6 +65,7 @@ The limits are counted by [watch time](metrics.md#watch-time), so they apply onl
 ![System updates: Block TV software updates, set to Blocked](../screenshots/advanced-updates.png)
 
 * **Block TV software updates:** Stops the TV installing LG's system updates, which can take away the access Glasshouse runs with. Apps and Glasshouse's own updates are unaffected.
+* **Update apps automatically:** Updates apps from LG's store by themselves, LG's `option.appUpdateMode` set to `auto` (`manual` as LG ships it). LG keeps this switch out of its settings menus. Shown only where the TV has the setting.
 
 ## Display
 
@@ -94,8 +95,12 @@ Per-port settings for HDMI Deep Colour (extended bandwidth for 4K HDR). Each inp
 
 * **Standby light:** Toggles the red standby indicator LED located on the front bezel of the TV.
 
+## Service menu
+
+Opens LG's engineering menus (**In Start** and **EZ Adjust**), unlocks the full menu on firmware that restricts it, and sends the default `0413` PIN to the TV without picking up the remote. See [Service menu access](service-menu.md).
+
 ![System tab: Quick Boot, Stay connected when off, Always Ready, nightly power-down and Wake-on-LAN, the On and Off Timers, screen-time limits, system updates, LG logo, sound, HDMI inputs, devices and the standby light](../screenshots/advanced.png)
 
-*The TV's own settings, grouped as Power & standby, Timers, Screen time, System updates, Display, Sound, HDMI inputs, Devices and Front lights.*
+*The TV's own settings, grouped as Power & standby, Timers, Screen time, System updates, Display, Sound, HDMI inputs, Devices, Front lights and Service menu.*
 
 PicCap and Hue Sync have their own [Ambient Light](ambient-light.md) page.

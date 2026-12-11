@@ -91,11 +91,15 @@ document.addEventListener('change', e => {
   const sel = e.target.closest('select[data-lgs]');
   if (sel) setLgs(sel, sel.value);
   const range = e.target.closest('input[type=range][data-lgs]');
-  if (range) setLgs(range, Number(range.value));
+  // A point of multipoint white balance names its entry and colour.
+  if (range) {
+    const point = range.dataset.wbp && range.dataset.wbp.split(':');
+    setLgs(range, point ? { point: Number(point[0]), channel: point[1], value: Number(range.value) } : Number(range.value));
+  }
 });
 document.addEventListener('input', e => {
   const range = e.target.closest('input[type=range][data-lgs]');
-  if (range) range.nextElementSibling.textContent = lgsNumber(Number(range.min), Number(range.value), range.dataset.fmt);
+  if (range) range.closest('.lgs-range').querySelector('.num').textContent = lgsNumber(Number(range.min), Number(range.value), range.dataset.fmt);
 });
 
 /*
@@ -110,6 +114,7 @@ function hdmiTable(rows, dims, inputs) {
   const on = /^hdmi(\d)$/.exec((dims.other && dims.other.gameInput) || '');
   const onPort = on ? Number(on[1]) : 0;
   const ports = [1, 2, 3, 4].filter(n => rows.some(r => r.port === n) || (single && n === onPort));
+  if (!ports.length) return '';
   const cell = (n, col) => {
     const r = rows.find(x => x.port === n && x.column === col) || (col === 'deepColor' && n === onPort ? single : null);
     return '<div>' + (r ? lgsControl(r) : '<span class="na">&mdash;</span>') + '</div>';
@@ -146,6 +151,15 @@ function lgsInactive(r) {
     : t('lgs.inactive', 'Not available with the TV’s current input or sound output.');
 }
 
+// The Remote tab's Pointer rows, left hidden on a TV that reports none.
+async function loadRemotePointer() {
+  let d;
+  try { d = await (await fetch(api('/api/lgsettings?section=pointer'), { cache: 'no-store' })).json(); } catch (e) { return; }
+  const rows = (d.rows || []).filter(r => r.section === 'pointer');
+  q('disc-remote-pointer').hidden = !rows.length;
+  q('remote-lgs-pointer').innerHTML = rows.map(lgsRow).join('');
+}
+
 // The Advanced tab's HDMI inputs and the SIMPLINK rows in Devices. Sound, and
 // each input's audio format, are on the Audio tab.
 var advLgsDevices = false;   // read by tick(), which can run before this line on the first load
@@ -154,8 +168,9 @@ async function loadAdvSettings() {
   try { d = await (await fetch(api('/api/lgsettings?section=hdmi,devices'), { cache: 'no-store' })).json(); } catch (e) { return; }
   const devices = (d.rows || []).filter(r => r.section === 'devices');
   const hdmi = (d.rows || []).filter(r => r.section === 'hdmi' && r.column !== 'audioFormat');
-  q('adv-hdmi').hidden = !hdmi.length;
-  q('adv-lgs-hdmi').innerHTML = hdmi.length ? hdmiTable(hdmi, d.dimensions || {}, d.inputs) : '';
+  const hdmiHtml = hdmi.length ? hdmiTable(hdmi, d.dimensions || {}, d.inputs) : '';
+  q('adv-hdmi').hidden = !hdmiHtml;
+  q('adv-lgs-hdmi').innerHTML = hdmiHtml;
   advLgsDevices = devices.length > 0;
   if (advLgsDevices) q('adv-devices').hidden = false;
   q('adv-lgs-devices').innerHTML = devices.map(lgsRow).join('');

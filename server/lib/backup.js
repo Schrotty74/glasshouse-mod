@@ -22,6 +22,7 @@ var fs = require('fs');
 var path = require('path');
 var util = require('./util');
 var screentime = require('./screentime');
+var browsers = require('./browsers');
 
 var msg = require('./say').msg;
 
@@ -32,7 +33,7 @@ var stateEnabled = false;
 var beforeRestore = null;
 var commitState = null;
 var readSettings = null;
-var SECTIONS = ['promotions', 'uploads', 'sound', 'devices', 'hdmi'];
+var SECTIONS = ['promotions', 'uploads', 'sound', 'devices', 'hdmi', 'pointer'];
 // lgsettings.js's other sections, kept per input, genre or picture mode.
 var SECTIONS_NOT_CARRIED = ['game', 'picture'];
 
@@ -68,10 +69,13 @@ var GLASSHOUSE = {
   },
   ntp: { server: isString, port: isPort, enabled: isBool },
   history: { enabled: isBool },
+  screenGlow: { allowed: isBool },
+  savedPages: { browser: browsers.isPageBrowser },
   backup: { daily: isBool },
+  inputs: { closeBanner: isBool, hideBanner: isBool },
   screenTime: screentime.VALID,
   prometheus: { enabled: isBool },
-  update: { check: isBool },
+  update: { check: isBool, askOnTv: isBool },
   apps: { repos: isCatalogList }
 };
 

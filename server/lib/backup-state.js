@@ -93,8 +93,23 @@ function validate(name, buf) {
        typeof value.label !== 'string' || value.label.length > 260 || typeof value.lat !== 'number' ||
        !isFinite(value.lat) || Math.abs(value.lat) > 90 || typeof value.lon !== 'number' ||
        !isFinite(value.lon) || Math.abs(value.lon) > 180)) throw new Error('Invalid weather location');
-  if (name === 'home-wallpaper.json' && (!value || ['black', 'own', 'landscape', 'abstract', 'shuffle'].indexOf(value.choice) < 0)) {
-    throw new Error('Invalid wallpaper choice');
+  if (name === 'home-wallpaper.json') {
+    if (!value || ['black', 'own', 'landscape', 'abstract', 'shuffle', 'video'].indexOf(value.choice) < 0) {
+      throw new Error('Invalid wallpaper choice');
+    }
+    ['videoUrls', 'videoInputs'].forEach(function (key) {
+      var values = value[key];
+      if (values !== undefined && (!Array.isArray(values) || values.length > wallpapers.MAX_VIDEO_SOURCES ||
+          values.some(function (url) { return !wallpapers.validVideoUrl(url); }))) throw new Error('Invalid wallpaper video URL');
+    });
+    if (value.choice === 'video' && (!value.videoUrls || !value.videoUrls.length)) {
+      throw new Error('Missing wallpaper videos');
+    }
+    if (value.videoItems !== undefined && (!Array.isArray(value.videoItems) ||
+        value.videoItems.length > wallpapers.MAX_VIDEO_SOURCES ||
+        value.videoItems.some(function (item) { return !item || !wallpapers.validVideoUrl(item.url); }))) {
+      throw new Error('Invalid wallpaper video item');
+    }
   }
   if (name === 'iptv/config.json') {
     if (!value || !Array.isArray(value.playlists) || value.playlists.length > 8) throw new Error('Invalid IPTV playlists');

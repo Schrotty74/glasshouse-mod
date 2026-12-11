@@ -243,8 +243,10 @@ function shortAppId(appId, aliases) {
 }
 
 // Whether an app id is one of the TV's inputs rather than an app.
+// webOS 4.5 opens AV and Component as com.webos.app.externalinput.av1 and
+// .component (a 32LM637B, #1468).
 function isInputAppId(id) {
-  return /^com\.webos\.app\.(hdmi\d|livetv|av\d|comp\d)/.test(String(id || ''));
+  return /^com\.webos\.app\.(hdmi\d|livetv|av\d|comp\d|externalinput\.)/.test(String(id || ''));
 }
 
 // The app id LG launches an input under, as the input command does.
@@ -277,41 +279,41 @@ function powerState(raw) {
  * the other way as one outside the table.
  */
 var PICTURE_MODES = {
-  personalized: { display: 'Personalized', label: 'personalized' },
-  hdrPersonalized: { display: 'HDR Personalized', label: 'personalized' },
+  personalized: { display: msg('pic.mode.personalized', 'Personalized'), label: 'personalized' },
+  hdrPersonalized: { display: msg('pic.mode.hdrPersonalized', 'HDR Personalized'), label: 'personalized' },
   dolbyHdrPersonalized: { label: 'personalized' },
-  vivid: { display: 'Vivid', label: 'vivid' },
-  hdrVivid: { display: 'HDR Vivid', label: 'vivid' },
-  dolbyHdrVivid: { display: 'Dolby Vision Vivid', label: 'vivid' },
-  standard: { display: 'Standard' },
-  normal: { display: 'Standard', label: 'standard' },
-  hdrStandard: { display: 'HDR Standard', label: 'standard' },
-  dolbyHdrStandard: { display: 'Dolby Vision Standard', label: 'standard' },
+  vivid: { display: msg('pic.mode.vivid', 'Vivid'), label: 'vivid' },
+  hdrVivid: { display: msg('pic.mode.hdrVivid', 'HDR Vivid'), label: 'vivid' },
+  dolbyHdrVivid: { display: msg('pic.mode.dolbyHdrVivid', 'Dolby Vision Vivid'), label: 'vivid' },
+  standard: { display: msg('pic.mode.standard', 'Standard') },
+  normal: { display: msg('pic.mode.standard', 'Standard'), label: 'standard' },
+  hdrStandard: { display: msg('pic.mode.hdrStandard', 'HDR Standard'), label: 'standard' },
+  dolbyHdrStandard: { display: msg('pic.mode.dolbyHdrStandard', 'Dolby Vision Standard'), label: 'standard' },
   hdrExternal: { label: 'standard' },
-  eco: { display: 'Eco', label: 'eco' },
+  eco: { display: msg('pic.mode.eco', 'Eco'), label: 'eco' },
   hdrEco: { label: 'eco' },
-  cinema: { display: 'Cinema', label: 'cinema' },
-  hdrCinema: { display: 'HDR Cinema', label: 'cinema' },
-  dolbyHdrCinema: { display: 'Dolby Vision Cinema', label: 'cinema' },
-  hdrCinemaBright: { display: 'HDR Cinema Bright', label: 'cinema_bright' },
-  dolbyHdrCinemaBright: { display: 'Dolby Vision Cinema Bright', label: 'cinema_bright' },
+  cinema: { display: msg('pic.mode.cinema', 'Cinema'), label: 'cinema' },
+  hdrCinema: { display: msg('pic.mode.hdrCinema', 'HDR Cinema'), label: 'cinema' },
+  dolbyHdrCinema: { display: msg('pic.mode.dolbyHdrCinema', 'Dolby Vision Cinema'), label: 'cinema' },
+  hdrCinemaBright: { display: msg('pic.mode.hdrCinemaBright', 'HDR Cinema Bright'), label: 'cinema_bright' },
+  dolbyHdrCinemaBright: { display: msg('pic.mode.dolbyHdrCinemaBright', 'Dolby Vision Cinema Bright'), label: 'cinema_bright' },
   dolbyHdrDarkAmazon: { label: 'cinema_bright' },
-  hdrCinemaHome: { display: 'HDR Cinema Home' },
-  dolbyHdrCinemaHome: { display: 'Dolby Vision Cinema Home' },
-  sports: { label: 'sports' },
-  game: { display: 'Game', label: 'game' },
-  hdrGame: { display: 'HDR Game', label: 'game' },
-  dolbyHdrGame: { display: 'Dolby Vision Game', label: 'game' },
+  hdrCinemaHome: { display: msg('pic.mode.hdrCinemaHome', 'HDR Cinema Home') },
+  dolbyHdrCinemaHome: { display: msg('pic.mode.dolbyHdrCinemaHome', 'Dolby Vision Cinema Home') },
+  sports: { display: msg('pic.mode.sports', 'Sports'), label: 'sports' },
+  game: { display: msg('pic.mode.game', 'Game'), label: 'game' },
+  hdrGame: { display: msg('pic.mode.hdrGame', 'HDR Game'), label: 'game' },
+  dolbyHdrGame: { display: msg('pic.mode.dolbyHdrGame', 'Dolby Vision Game'), label: 'game' },
   photo: { label: 'photo' },
-  filmMaker: { display: 'Filmmaker', label: 'filmmaker' },
-  hdrFilmMaker: { display: 'HDR Filmmaker', label: 'filmmaker' },
-  dolbyHdrFilmMaker: { display: 'Dolby Vision Filmmaker' },
-  expert1: { display: 'ISF Expert (Bright)', label: 'expert_bright' },
-  expert2: { display: 'ISF Expert (Dark)', label: 'expert_dark' },
-  technicolor: { display: 'Technicolor' },
-  technicolorHdr: { display: 'Technicolor HDR' },
-  hdrEffect: { display: 'HDR Effect', label: 'hdr_effect' },
-  gallery: { display: 'Gallery', label: 'gallery' }
+  filmMaker: { display: msg('pic.mode.filmMaker', 'Filmmaker'), label: 'filmmaker' },
+  hdrFilmMaker: { display: msg('pic.mode.hdrFilmMaker', 'HDR Filmmaker'), label: 'filmmaker' },
+  dolbyHdrFilmMaker: { display: msg('pic.mode.dolbyHdrFilmMaker', 'Dolby Vision Filmmaker') },
+  expert1: { display: msg('pic.mode.expert1', 'ISF Expert (Bright)'), label: 'expert_bright' },
+  expert2: { display: msg('pic.mode.expert2', 'ISF Expert (Dark)'), label: 'expert_dark' },
+  technicolor: { display: msg('pic.mode.technicolor', 'Technicolor') },
+  technicolorHdr: { display: msg('pic.mode.technicolorHdr', 'Technicolor HDR') },
+  hdrEffect: { display: msg('pic.mode.hdrEffect', 'HDR Effect'), label: 'hdr_effect' },
+  gallery: { display: msg('pic.mode.gallery', 'Gallery'), label: 'gallery' }
 };
 
 /*
@@ -381,14 +383,21 @@ var AUDIO_CODECS = {
   pcm: 'PCM',
   lpcm: 'PCM',
   aac: 'AAC',
+  mpeg4aaclc: 'AAC',
   heaac: 'HE-AAC',
   ac3: 'Dolby Digital',
   eac3: 'Dolby Digital Plus',
+  eac3atmos: 'Dolby Digital Plus',
   ac4: 'Dolby AC-4',
   truehd: 'Dolby TrueHD',
   dts: 'DTS',
+  dtscd: 'DTS',
+  dtsexpress: 'DTS Express',
   dtshd: 'DTS-HD',
+  dtshdma: 'DTS-HD MA',
   dtsx: 'DTS:X',
+  dtsxp1: 'DTS:X',
+  dtsxp2: 'DTS:X',
   mpeg: 'MPEG audio',
   mpegh: 'MPEG-H',
   mp3: 'MP3',
@@ -397,11 +406,21 @@ var AUDIO_CODECS = {
   flac: 'FLAC'
 };
 
+// Sentinel strings LG's audiod and audio drivers emit when no codec is known
+// (e.g. "none", "unknown", "NO_AUDIO", or glibc "(null)" for web/MSE pipelines).
+var NO_AUDIO_VALUE = /^(?:none|unknown|null|\(null\)|nil|undefined|n\/a|na|invalid|no[_\s-]?audio|not[_\s-]?available|unidentified|-+|0)$/;
+
 // A codec outside the table is shown as the TV gives it, in capitals.
+// null for sentinels or anything with non-codec punctuation such as "(null)".
 function audioCodec(raw) {
-  var codec = String(raw || '').toLowerCase();
+  var codec = String(raw || '').trim().toLowerCase().replace(/^(?:lx_)?aud_codec_/, '');
+  if (!codec || NO_AUDIO_VALUE.test(codec) || /[()[\]]/.test(codec)) return null;
+  var compact = codec.replace(/[_\s-]+/g, '');
+  var display = AUDIO_CODECS.hasOwnProperty(codec) ? AUDIO_CODECS[codec]
+    : AUDIO_CODECS.hasOwnProperty(compact) ? AUDIO_CODECS[compact]
+    : codec.toUpperCase();
   return {
-    display: AUDIO_CODECS.hasOwnProperty(codec) ? AUDIO_CODECS[codec] : codec.toUpperCase(),
+    display: display,
     label: snakeCase(codec)
   };
 }
@@ -409,10 +428,12 @@ function audioCodec(raw) {
 /*
  * The same answer's immersive: none, or the object-based format on top of the
  * codec. The libraries spell Atmos atmos, DOLBY_ATMOS and "Dolby Atmos".
- * null for none or nothing.
+ * null for none, unknown, "(null)", or nothing.
  */
 function audioImmersive(raw) {
-  var v = String(raw || '').toLowerCase().replace(/[\s_:-]+/g, '');
+  var trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed || NO_AUDIO_VALUE.test(trimmed) || /[()[\]]/.test(trimmed)) return null;
+  var v = trimmed.replace(/[\s_:-]+/g, '');
   if (!v || v === 'none') return null;
   if (v === 'atmos' || v === 'dolbyatmos') return { display: 'Dolby Atmos', label: 'dolby_atmos' };
   if (v === 'dtsx') return { display: 'DTS:X', label: 'dts_x' };

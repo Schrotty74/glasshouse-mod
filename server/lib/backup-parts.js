@@ -34,10 +34,12 @@ var apps = null;
 var home = null;
 /** @type {typeof import('./resettime')} */
 var resettime = null;
+/** @type {typeof import('./habar') | null} */
+var haBar = null;
 /** @type {function(function(boolean): void): void} */
 var alwaysOnSupported = function (cb) { cb(false); };
 
-var BROWSER_APP = 'com.webos.app.browser';
+var browsers = require('./browsers');
 
 function isBool(v) { return typeof v === 'boolean'; }
 function isOn(v) { return v === true || v === 'on' || v === 'ON' || v === 'true'; }
@@ -248,7 +250,7 @@ var PARTS = [
       luna('com.webos.applicationManager/listLaunchPoints', {}, function (r) {
         if (!r || !Array.isArray(r.launchPoints)) return cb(undefined);
         cb(r.launchPoints.filter(function (p) {
-          return p && p.id === BROWSER_APP && p.lptype === 'bookmark' && p.params && typeof p.params.target === 'string';
+          return browsers.isSavedPage(p) && p.params && typeof p.params.target === 'string';
         }).map(function (p) { return { title: String(p.title || ''), address: p.params.target }; }));
       });
     },
@@ -305,6 +307,54 @@ var PARTS = [
     }
   },
   {
+    // How many points one press of a Brightness key moves the picture, kept with the remote keys.
+    id: 'brightnessStep',
+    valid: function (v) { return typeof v === 'number' && v % 1 === 0 && v >= 1 && v <= 50; },
+    read: function (cb) {
+      remoteKeys.getRemoteKeys(function (r) {
+        cb(r && r.supported && typeof r.brightnessStep === 'number' ? r.brightnessStep : undefined);
+      });
+    },
+    write: function (v, cb) { remoteKeys.setBrightnessStep(v, cb); }
+  },
+  {
+    // How the level bar of a Brightness key looks, 'lg', 'horizontal', 'vertical' or 'none', kept with the remote keys.
+    id: 'brightnessBarStyle',
+    valid: function (v) { return v === 'lg' || v === 'horizontal' || v === 'vertical' || v === 'none'; },
+    read: function (cb) {
+      remoteKeys.getRemoteKeys(function (r) {
+        cb(r && r.supported && typeof r.brightnessBarStyle === 'string' ? r.brightnessBarStyle : undefined);
+      });
+    },
+    write: function (v, cb) { remoteKeys.setBrightnessBarStyle(v, cb); }
+  },
+  {
+    // Whether an ARC receiver's volume is drawn as the volume bar, kept with the remote keys.
+    id: 'speakerVolumeBar',
+    valid: function (v) { return typeof v === 'boolean'; },
+    read: function (cb) {
+      remoteKeys.getRemoteKeys(function (r) {
+        cb(r && r.supported && r.speakerBarOffered ? !!r.speakerVolumeBar : undefined);
+      });
+    },
+    write: function (v, cb) { remoteKeys.setSpeakerVolumeBar(v, cb); }
+  },
+  {
+    // Whether the Remote tab is folded to the remote(s) detected: { mode: 'auto' | 'all' }.
+    id: 'remoteSelection',
+    action: 'remoteSelection',
+    valid: function (v) {
+      return isObject(v) && (v.mode === 'auto' || v.mode === 'all');
+    },
+    read: function (cb) {
+      remoteKeys.getRemoteKeys(function (r) {
+        if (!r || !r.supported || !r.remotes) return cb(undefined);
+        cb({ mode: r.remotes.mode });
+      });
+    },
+    write: function (v, cb) { remoteKeys.setRemoteSelection(v.mode, cb); }
+  },
+  {
     // { '1'..'9': what the key opens, '' for nothing }.
     id: 'quickAccess',
     action: 'quickAccess',
@@ -359,6 +409,19 @@ var PARTS = [
     valid: function (v) { return typeof v === 'number' && v % 1 === 0 && v >= 0 && v <= 1440; },
     read: function (cb) { cb(config && typeof config.screensaverPowerOffMinutes === 'number' ? config.screensaverPowerOffMinutes : 0); },
     write: function (v, cb) { control('screensaverPowerOff', v || '', cb); }
+  },
+  {
+    id: 'haBar',
+    valid: function (v) {
+      return Array.isArray(v) && v.length <= 16 && v.every(function (item) {
+        return isObject(item) && typeof item.id === 'string' && /^[a-z0-9_]+\.[a-z0-9_]+$/.test(item.id) &&
+          (item.label === undefined || (typeof item.label === 'string' && item.label.length <= 40)) &&
+          (item.control === undefined || typeof item.control === 'boolean');
+      });
+    },
+    read: function (cb) { cb(haBar ? haBar.listConfig().entities : []); },
+    refuse: function () { return haBar ? null : 'absent'; },
+    write: function (v, cb) { cb(haBar.saveConfig(v)); }
   }
 ];
 
@@ -374,10 +437,11 @@ var NOT_CARRIED = {
   input: 'action', sendText: 'action', launch_app: 'action', launchApp: 'action', launch_url: 'action',
   launchUrl: 'action', close_app: 'action', closeApp: 'action', playback: 'action', media: 'action',
   resetAdId: 'action', clearAdCookies: 'action', privacyAllOff: 'action', sleepTimer: 'action',
-  piccap: 'action', huesync: 'action', huesyncSetting: 'external Hue Sync app settings, not stored by Glasshouse', serviceMenuOpen: 'action', tvAppInstall: 'action', tvAppRemove: 'action',
+  piccap: 'action', huesync: 'action', huesyncSetting: 'external Hue Sync app settings, not stored by Glasshouse', serviceMenuOpen: 'action', serviceMenuPin: 'action', tvAppInstall: 'action', tvAppRemove: 'action',
   rcu: 'action', keyboardText: 'action', keyboardKey: 'action', screensaver: 'action', toast: 'action',
   screensaverRandomPool: 'choose',
   powerOn: 'action', powerOff: 'action', reboot: 'action', refresherSchedule: 'action', refresherCancel: 'action',
+  soundTest: 'action', channel: 'action', pictureReset: 'action', whiteBalanceReset: 'action',
   updateCheck: 'action', update: 'action', updateRollback: 'action', clearHistory: 'action',
   // Picture settings are kept per input and picture mode, and suit the panel.
   picture_mode: 'panel', pictureMode: 'panel', energySaving: 'panel', backlight: 'panel',
@@ -391,18 +455,21 @@ var NOT_CARRIED = {
   // An On or Off Timer wakes or switches off the TV it was set on.
   powerTimer: 'choose',
   blockTvUpdates: 'choose',
+  appAutoUpdate: 'choose',
   // Rewrites LG's app list and restarts its app manager; Glasshouse Home's own hiding is in the layout.
   tileHiding: 'choose',
+  // Rewrites LG's No Signal screen, as tile hiding rewrites its app list.
+  plainNoSignal: 'choose',
   // Screen saver entity slots and colors can be chosen per TV.
   screensaverEntities: 'choose', screensaverColor: 'choose',
-  setTileHidingAllowed: 'experimental', setWebos10ScreensaversAllowed: 'experimental', setInputBarAllowed: 'experimental', setPointerEnabled: 'experimental', setPointerSettings: 'experimental',
+  setTileHidingAllowed: 'experimental', setWebos10ScreensaversAllowed: 'experimental', setInputBarAllowed: 'experimental', setPointerEnabled: 'experimental', setLunaViaPalmbus: 'experimental', setPointerSettings: 'experimental',
   setNetworkDebuggerAllowed: 'access', setDashboardPort: 'access',
   setDeviceName: 'tvName',
   // config.json's, in backup.js's GLASSHOUSE.
   // The adBlock part's control under its other names.
   adblock: 'carried', toggleAdBlock: 'carried',
-  updateAutoCheck: 'carried', setPrometheusEnabled: 'carried', setNtpServer: 'carried', setNtpEnabled: 'carried',
-  setHistoryEnabled: 'carried', setBackupDaily: 'carried',
+  updateAutoCheck: 'carried', updateAskOnTv: 'carried', closeInputBanner: 'carried', hideInputBanner: 'carried', setPrometheusEnabled: 'carried', setNtpServer: 'carried', setNtpEnabled: 'carried',
+  setHistoryEnabled: 'carried', setBackupDaily: 'carried', setScreenGlowAllowed: 'carried', setPageBrowser: 'carried',
   // One of lgsettings.js's rows: carried by its section.
   lgSetting: 'carried'
 };
@@ -419,6 +486,7 @@ function init(opts) {
   apps = opts.apps;
   home = opts.home || null;
   if (opts.resettime) resettime = opts.resettime;
+  if (opts.habar || opts.haBar) haBar = opts.habar || opts.haBar;
   if (opts.alwaysOnSupported) alwaysOnSupported = opts.alwaysOnSupported;
 }
 

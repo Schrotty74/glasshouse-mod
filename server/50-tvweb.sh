@@ -60,27 +60,51 @@ if [ -f /var/lib/tvweb/adblock_enabled ] && [ -f /var/lib/tvweb/adblock_hosts ];
   sed -i '/nextlgsdp\.com/d; /tv\.wiselg\.com/d' /var/lib/tvweb/adblock_hosts 2>/dev/null || true
   # Other tools' lines (AmazOff, whose boot hook runs before this one, and
   # other blockers' sinkholes, #1370) are taken from this boot's /etc/hosts,
-  # and the last boot's are dropped. The table's own lines are comments,
-  # localhost and its sinkholes, up to KEPT; the Homebrew Channel's update
-  # block points the update servers at 127.0.0.1. privacy.js
-  # foreignHostsLines tells them apart the same way.
+  # with the comments over them (#1716), and the last boot's are dropped. The
+  # table's own lines are its comments, localhost and its sinkholes, up to
+  # KEPT or another tool's comment; the Homebrew Channel's update block points
+  # the update servers at 127.0.0.1. privacy.js foreignHostsLines tells them
+  # apart the same way.
   OWN='^[[:space:]]*(#|$)|^[[:space:]]*(0\.0\.0\.0|::)[[:space:]]|localhost|ip6-'
-  SINK='^[[:space:]]*(0\.0\.0\.0|::)[[:space:]]'
-  UPDATES='[[:space:]](snu|snu-dev|su|su-dev|su-ssl|nsu)\.lge\.com([[:space:]]|$)'
   KEPT='# Kept from /etc/hosts, where other tools put them'
-  if grep -q -F 'LG Ad & Telemetry Blackhole' /etc/hosts 2>/dev/null; then
-    # This table, mounted already: other tools' sinkholes are under KEPT.
-    OTHERS=$(awk -v h="$KEPT" 'f; $0 == h { f = 1 }' /etc/hosts | grep -E "$SINK"; grep -v -E "$OWN|$UPDATES" /etc/hosts)
-  else
-    OTHERS=$(grep -E "$SINK" /etc/hosts; grep -v -E "$OWN|$UPDATES" /etc/hosts)
-  fi
+  OURS=0
+  grep -q -F 'LG Ad & Telemetry Blackhole' /etc/hosts 2>/dev/null && OURS=1
+  OTHERS=$(awk -v kept="$KEPT" -v ours="$OURS" '
+    function keep(l,  i) {
+      for (i = 1; i <= n; i++) if (!(c[i] in seen)) { print c[i]; seen[c[i]] = 1 }
+      n = 0
+      if (!(l in seen)) { print l; seen[l] = 1 }
+    }
+    BEGIN { others = !ours; n = 0 }
+    {
+      l = $0; sub(/^[ \t]+/, "", l); sub(/[ \t]+$/, "", l)
+      if (l == "") next
+      if (substr(l, 1, 1) == "#") {
+        if (l == kept) others = 1
+        if (l == kept || index(l, "LG Ad & Telemetry Blackhole") || index(l, "TV software updates, blocked by")) { n = 0; next }
+        others = 1; c[++n] = l; next
+      }
+      if (l ~ /^(0\.0\.0\.0|::)[ \t]/) { if (others) keep(l); else n = 0; next }
+      if (l ~ /localhost|ip6-/ || l ~ /[ \t](snu|snu-dev|su|su-dev|su-ssl|nsu)\.lge\.com([ \t]|$)/) { n = 0; next }
+      keep(l)
+    }' /etc/hosts 2>/dev/null)
   {
-    awk -v h="$KEPT" '$0 == h { exit } { print }' /var/lib/tvweb/adblock_hosts | grep -E "$OWN"
+    awk -v h="$KEPT" '$0 == h { exit } /^#/ && !index($0, "LG Ad & Telemetry Blackhole") && !index($0, "TV software updates, blocked by") { exit } { print }' /var/lib/tvweb/adblock_hosts | grep -E "$OWN"
     if [ -n "$OTHERS" ]; then printf '%s\n%s\n' "$KEPT" "$OTHERS"; fi
   } > /var/lib/tvweb/adblock_hosts.new 2>/dev/null \
     && cat /var/lib/tvweb/adblock_hosts.new > /var/lib/tvweb/adblock_hosts
   rm -f /var/lib/tvweb/adblock_hosts.new
+  # Where /etc/hosts is a shared mount, as LG's on a C2 and another tool's on a
+  # B4, the table would reach the file under it too (#1571), and the new bind
+  # inherits /var/lib's shared group so a later mount over /etc/hosts would
+  # land on adblock_hosts itself (#1712): make /etc/hosts a slave both ways.
+  if awk '$5 == "/etc/hosts" { for (i = 7; $i != "-"; i++) if ($i ~ /^shared:/) s = 1 } END { exit !s }' /proc/self/mountinfo 2>/dev/null; then
+    mount --make-slave /etc/hosts 2>/dev/null || true
+  fi
   mount --bind /var/lib/tvweb/adblock_hosts /etc/hosts 2>/dev/null || true
+  if awk '$5 == "/etc/hosts" { s = 0; for (i = 7; $i != "-"; i++) if ($i ~ /^shared:/) s = 1 } END { exit !s }' /proc/self/mountinfo 2>/dev/null; then
+    mount --make-slave /etc/hosts 2>/dev/null || true
+  fi
 fi
 
 # sam reads each appinfo.json only when it scans, and restarting it to make it
@@ -126,7 +150,15 @@ sam_nudge() {
 # never left blocked by a run cut short. Mirrors lib/samrescan.js.
 # webOS 11 refuses the block without forceBlockSystemApp, which its schema
 # requires (#768); it is sent only where the schema names it.
+# Nothing is blocked where sam has no release: a G3 on webOS 8.4.0 blocked
+# LG's Home and could not release it, so it would not launch until a reboot
+# (#1493). A release of the app first, which changes nothing where it is not
+# blocked, says whether sam has one ("Unknown method" where not, or nothing).
 sam_reread_app() {
+  probe=$(luna-send -n 1 luna://com.webos.applicationManager/releaseBlockSystemApp "{\"id\":\"$1\"}" 2>/dev/null)
+  case "$probe" in
+    ''|*'Unknown method'*) return 1 ;;
+  esac
   force=
   grep -q '"forceBlockSystemApp"' /etc/palm/schemas/sam/applicationManager.blockSystemApp.schema 2>/dev/null &&
     force=',"forceBlockSystemApp":false'
@@ -257,19 +289,13 @@ webos_major=$(sed -n 's/.*webOS[^0-9]*\([0-9][0-9]*\)\..*/\1/p' /etc/issue 2>/de
 # under it, and its own layout too. The server does the same at its start,
 # for a hook that did not run.
 # On webOS 10 and later LG's Home is a Flutter app run as
-# "flutter-client -i com.webos.app.home"; webOS 8 and webOS 12 and later, where
-# it is untried, only with allowExperimentalHome in config.json. sam ignores the
-# nudge there (above), so the app is reread with a block and release first.
+# "flutter-client -i com.webos.app.home". sam ignores the nudge there (above),
+# so the app is reread with a block and release first. Laid over LG's Home on
+# webOS 7 and later, as lib/home.js offers it there (lib/compat).
 homeapp=/usr/palm/applications/com.webos.app.home
 homestage=/var/lib/tvweb/home-takeover
 home_os=0
-[ "$webos_major" = "7" ] && home_os=1
-[ "$webos_major" = "9" ] && home_os=1
-[ "$webos_major" = "10" ] && home_os=1
-[ "$webos_major" = "11" ] && home_os=1
-if [ "$webos_major" = "8" ] || [ "${webos_major:-0}" -ge 12 ] 2>/dev/null; then
-  grep -q '"allowExperimentalHome"[[:space:]]*:[[:space:]]*true' /var/lib/tvweb/config.json 2>/dev/null && home_os=1
-fi
+[ "${webos_major:-0}" -ge 7 ] 2>/dev/null && home_os=1
 # Only Glasshouse Home's own staged copy, told by device and inode as
 # lib/home-takeover.js does: another launcher, such as CleanYourTV, may be
 # mounted here by a hook that ran before this one.
@@ -331,7 +357,7 @@ home_open_at_boot() {
     return 0
   fi
   target_home=com.webos.app.home
-  case "$webos_major" in 3|4|5|6) target_home=com.tvweb.home ;; esac
+  case "$webos_major" in 2|3|4|5|6) target_home=com.tvweb.home ;; esac
   luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$target_home\"}" 2>/dev/null |
     grep -q '"returnValue": *true' || return 0
   # The server watches for the view from its start and opens LG's Home if it
@@ -360,7 +386,7 @@ if [ "$home_os" -eq 1 ] && [ -f "$homestage/appinfo.json" ] &&
     for pid in $(lg_home_pids); do kill "$pid" 2>/dev/null; done
     echo "$(date): sam did not take Glasshouse Home - LG's Home kept"
   fi
-elif { [ "$webos_major" = "3" ] || [ "$webos_major" = "4" ] || [ "$webos_major" = "5" ] || [ "$webos_major" = "6" ]; } && grep -q '"enabled"[[:space:]]*:[[:space:]]*true' /var/lib/tvweb/home.json 2>/dev/null; then
+elif { [ "$webos_major" = "2" ] || [ "$webos_major" = "3" ] || [ "$webos_major" = "4" ] || [ "$webos_major" = "5" ] || [ "$webos_major" = "6" ]; } && grep -q '"enabled"[[:space:]]*:[[:space:]]*true' /var/lib/tvweb/home.json 2>/dev/null; then
   home_open_at_boot
 fi
 

@@ -33,6 +33,20 @@ state.restore(state.prepare(shuffle));
 assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'home-wallpaper.json'), 'utf8')).choice, 'shuffle');
 assert.deepEqual(fs.readFileSync(path.join(dir, 'home-wallpaper-shuffle/abcd1234.jpg')), jpeg);
 
+var videoFile = { choice: 'video', videoUrls: ['https://example.com/background.mp4'],
+  videoInputs: ['https://example.com/background.mp4'], videoShuffle: true, videoStyle: { showClock: false } };
+put('home-wallpaper.json', JSON.stringify(videoFile));
+var videoBackup = state.create();
+put('home-wallpaper.json', '{"choice":"black"}');
+state.restore(state.prepare(videoBackup));
+assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'home-wallpaper.json'), 'utf8')), videoFile);
+var rejectedVideo = JSON.parse(JSON.stringify(videoBackup));
+var videoEntry = rejectedVideo.files.filter(function (file) { return file.name === 'home-wallpaper.json'; })[0];
+var badVideo = util.toBuffer(JSON.stringify({ choice: 'video', videoUrls: ['file:///private.mov'] }), 'utf8');
+videoEntry.data = badVideo.toString('base64');
+videoEntry.sha256 = require('crypto').createHash('sha256').update(badVideo).digest('hex');
+assert.throws(function () { state.prepare(rejectedVideo); }, /Invalid wallpaper video URL/);
+
 var broken = JSON.parse(JSON.stringify(snapshot));
 broken.files[0].data = 'e30=';
 assert.throws(function () { state.prepare(broken); }, /checksum/);

@@ -192,9 +192,17 @@ function httpRoundTrip() {
   var routes = require('../server/lib/routes');
   var dir = path.join(os.tmpdir(), 'gh-theme-http-' + process.pid);
   fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'home.json'), JSON.stringify({ view: 'alternative',
+    showClock: false, order: { app: ['netflix','youtube.leanback.v4'], dev: ['HDMI_2','HDMI_1'] },
+    colours: { text: '#e8e4df', accent: '#e9ad55' }, wallShuffleMinutes: 15 }));
+  fs.writeFileSync(path.join(dir, 'home-wallpaper.json'), '{"choice":"own"}');
   home.init({ stateDir: dir, webosVersion: '9.2.2', port: 8080, themesDir: path.join(dir, 'themes') });
   routes.init({ config: { allowControl: true }, home: home });
   var layout = JSON.parse(JSON.stringify(home.layout()));
+  assert.strictEqual(layout.view, 'alternative');
+  assert.strictEqual(layout.showClock, false);
+  assert.strictEqual(layout.wallShuffleMinutes, 15);
+  assert.strictEqual(home.viewStatus().wallpapers.choice, 'own');
   var server = http.createServer(routes.handleRequest);
 
   function request(method, url, type, data, done) {
@@ -223,6 +231,12 @@ function httpRoundTrip() {
       assert.strictEqual(res.statusCode, 200, body.toString());
       assert.strictEqual(JSON.parse(body.toString()).theme.name, 'Teal night');
       assert.deepEqual(home.layout(), layout);
+      // The current upstream catalogue is hashed and deduplicated by the view.
+      // Theme changes must be part of the resulting data, not added afterwards.
+      home.catalogueReply(function (themed) {
+        assert.strictEqual(themed.theme.name, 'Teal night');
+        assert.ok(themed.rev && themed.layoutVersion);
+      });
       var imageUrl = theme.view().wallpaper.urls[0];
       request('GET', imageUrl, null, null, function (imageRes, image) {
         assert.strictEqual(imageRes.headers['content-type'], 'image/png');
